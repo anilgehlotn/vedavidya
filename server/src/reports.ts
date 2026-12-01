@@ -9,6 +9,7 @@ import { all, json, one } from "./db.js";
 import type { Question, Section, SheetEvaluation, ReteachBrief } from "./ai/schemas.js";
 import { storage } from "./lib/storage.js";
 import { Semaphore } from "./lib/semaphore.js";
+import { mathToText } from "./lib/mathText.js";
 import { fmtMarks, layoutMarks, NOTE_SIZE, penCircle, seedOf, wavyLine } from "./lib/sheetMarks.js";
 
 const FONTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../fonts");
@@ -138,8 +139,10 @@ function computeTestReport(testId: string, orgId: string): TestReport | null {
 
 type Doc = PDFKit.PDFDocument;
 const L = 42, W = 595.28 - 84, BOTTOM = 841.89 - 56;
+// PDFs can't draw LaTeX: the AI's "$a_n = a + (n-1)d$" becomes "aₙ = a + (n−1)d".
 const clean = (s: unknown, max = 2000) => {
-  const t = String(s ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").replace(/\s+\n/g, "\n").trim();
+  const t = mathToText(String(s ?? "")).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").replace(/\s+\n/g, "\n")
+    .replace(/^[ \t]*[-*][ \t]+/gm, "   • ").replace(/\*\*([^*]+)\*\*/g, "$1").trim(); // markdown bullets and bold → plain
   return t.length > max ? t.slice(0, max - 1).trimEnd() + "…" : t;
 };
 const fmtDate = (s: string | null) => {

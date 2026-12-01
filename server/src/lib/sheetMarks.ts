@@ -2,7 +2,8 @@
 // answer, the marks circled in the right margin, short red comments next to the mistake, and the total
 // circled at the top of the first page. Used by the on-screen sheet, the in-browser marked copy and the
 // server's PDF report (the web app imports this file), so all three look the same.
-// Everything is a fraction of the page width (x) or height (y). Self-contained: no imports.
+// Everything is a fraction of the page width (x) or height (y). Imports only mathText (also self-contained).
+import { mathToText } from "./mathText.js";
 
 export type MarkKind = "tick" | "half" | "cross";
 export interface Mark { qid: string; kind: MarkKind; x: number; y: number }
@@ -28,7 +29,7 @@ const RIGHT_EDGE = 0.86;
 
 const clamp = (v: unknown, lo: number, hi: number, dflt: number) => (typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : dflt);
 export const fmtMarks = (n: number) => (Math.round(n * 2) / 2).toString();
-export const noteText = (s: string) => s.replace(/\$/g, "").replace(/\\(frac|cdot|times)/g, (_, k) => (k === "frac" ? "" : k === "cdot" ? "·" : "×")).replace(/[{}]/g, "").trim();
+export const noteText = (s: string) => mathToText(s).replace(/\$/g, "").trim();
 
 /** Marks per page (0-based page index). Questions without a location are left off the sheet.
  *  Like a teacher, a block of objective questions (MCQ / numerical) on a page gets one circled subtotal
