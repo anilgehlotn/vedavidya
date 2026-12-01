@@ -1,4 +1,4 @@
-import { loadTestReport, pdfName, studentReportPdf } from "../reports.js";
+import { loadTestReport, pdfName, studentReportWithSheet } from "../reports.js";
 import { sendPdf, withSubtopics } from "./reports.js";
 import { pageTypes, paperForViewer, withD6 } from "./tests.js";
 import { Router } from "express";
@@ -141,7 +141,7 @@ publicRoutes.post("/contact", contactLimit, (req, res) => {
 // Public report card shared with parents by link.
 publicRoutes.get("/public/report/:token", (req, res) => {
   const row = one<any>(`
-    SELECT a.*, t.title AS test_title, t.results_published, u.name AS student_name, o.name AS org_name,
+    SELECT a.*, t.title AS test_title, t.results_published, t.org_id, u.name AS student_name, o.name AS org_name,
            p.sections, coalesce(nullif(trim(t.subject),''), p.subject) AS subject, p.total_marks
     FROM share_tokens s JOIN attempts a ON a.id = s.attempt_id JOIN tests t ON t.id = a.test_id
     JOIN users u ON u.id = a.student_id JOIN orgs o ON o.id = t.org_id JOIN question_papers p ON p.id = t.paper_id
@@ -149,9 +149,14 @@ publicRoutes.get("/public/report/:token", (req, res) => {
   if (!row || !row.results_published) return res.status(404).json({ error: "This report is not available" });
   const rank = all<{ student_id: string }>("SELECT student_id FROM attempts WHERE test_id = ? AND score IS NOT NULL ORDER BY score DESC", row.test_id)
     .findIndex((r) => r.student_id === row.student_id) + 1;
+  // Topic by topic, with the class average, the same numbers as the PDF report card.
+  const tr = loadTestReport(row.test_id, row.org_id);
+  const me = tr?.results.find((x) => x.attemptId === row.id);
+  const topics = (me?.topics ?? []).map((t) => ({ chapter: t.chapter, sub: t.sub, got: t.got, max: t.max, pct: t.pct, class_pct: tr!.topicAvg.get(t.topic) ?? null }))
+    .sort((a, b) => a.pct - b.pct);
   res.json({
     org_name: row.org_name, student_name: row.student_name, test_title: row.test_title, subject: row.subject,
-    score: row.score, max_score: row.max_score, rank, evaluation: withD6(json<{ questions: unknown[] } | null>(row.evaluation, null)),
+    score: row.score, max_score: row.max_score, rank, class_avg: tr?.classAvg ?? null, students: tr?.results.length ?? null, topics, evaluation: withD6(json<{ questions: unknown[] } | null>(row.evaluation, null)),
     files: json<string[]>(row.files, []).length, page_types: pageTypes(row.files),
     // Questions with the student's marks; answers and solutions only once no other unpublished test uses this paper.
     sections: paperForViewer(row.test_id)?.sections ?? [], answers_hidden: paperForViewer(row.test_id)?.answers_hidden ?? true,
@@ -175,5 +180,5 @@ publicRoutes.get("/public/report/:token/pdf", (req, res, next) => { (async () =>
   const r = loadTestReport(row.test_id, row.org_id);
   const s = r?.results.find((x) => x.attemptId === row.id);
   if (!r || !s) return res.status(404).json({ error: "This report is not available" });
-  sendPdf(res, studentReportPdf(r, [row.id]), pdfName(r.test.title, s.name));
+  sendPdf(res, await studentReportWithSheet(r, row.id), pdfName(r.test.title, s.name));
 })().catch(next); });

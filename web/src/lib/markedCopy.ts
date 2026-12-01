@@ -1,22 +1,11 @@
-// Builds "the marked answer sheet" as a PDF in the browser: each page photo with the same red ticks,
-// crosses, circled marks and circled total that the on-screen sheet shows.
-import type { PageMarks } from "./marks";
+// Builds "the marked answer sheet" as a PDF in the browser. Each page photo is drawn on a canvas with the same
+// red ticks, crosses, pen-circled marks, handwritten comments and circled total as the on-screen sheet
+// (same layout, same Kalam handwriting), then the finished pages go into one PDF.
+import { fmtMarks, NOTE_SIZE, penCircle, seedOf, wavyLine, type PageMarks } from "./marks";
 
-const RED = { r: 0.878, g: 0.188, b: 0.165 };
-const TICK = "M 0 11 L 8 20 L 26 0";
-const CROSS = "M 0 0 L 18 18 M 18 0 L 0 18";
-
-async function toJpegBytes(blob: Blob): Promise<{ bytes: Uint8Array; png: boolean }> {
-  if (blob.type === "image/jpeg") return { bytes: new Uint8Array(await blob.arrayBuffer()), png: false };
-  if (blob.type === "image/png") return { bytes: new Uint8Array(await blob.arrayBuffer()), png: true };
-  const bmp = await createImageBitmap(blob);
-  const c = document.createElement("canvas");
-  c.width = bmp.width; c.height = bmp.height;
-  const ctx = c.getContext("2d")!;
-  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height); ctx.drawImage(bmp, 0, 0);
-  const out = await new Promise<Blob>((ok, bad) => c.toBlob((b) => (b ? ok(b) : bad(new Error("Couldn't read a page"))), "image/jpeg", 0.9));
-  return { bytes: new Uint8Array(await out.arrayBuffer()), png: false };
-}
+const RED = "#e0302a";
+const HAND = "Kalam, cursive";
+const MAX_EDGE = 1800; // px; keeps a 10-page sheet a few MB
 
 export interface MarkedSheet {
   /** One image Blob per page (null for pages that can't be drawn on, which are skipped). */
@@ -27,54 +16,94 @@ export interface MarkedSheet {
   label?: string;
 }
 
+/** Draws one page's corrections onto a canvas of size W × H that already holds the page photo. */
+export function drawMarks(ctx: CanvasRenderingContext2D, W: number, H: number, page: PageMarks | undefined, total: { score: number; max: number } | null) {
+  const u = W / 600; // pen width scale
+  ctx.save();
+  ctx.strokeStyle = RED; ctx.fillStyle = RED; ctx.lineCap = "round"; ctx.lineJoin = "round";
+  const path = (d: string, sx: number, sy: number, ox = 0, oy = 0) => {
+    // Scale the path, not the pen: the line keeps the same width whatever the path's own units.
+    ctx.save(); ctx.translate(ox, oy); ctx.scale(sx, sy); ctx.lineWidth = ctx.lineWidth / Math.max(sx, sy); ctx.stroke(new Path2D(d)); ctx.restore();
+  };
+  for (const [k, n] of (page?.notes ?? []).entries()) {
+    ctx.lineWidth = 2.2 * u; ctx.globalAlpha = n.kind === "note" ? 0.5 : 0.85;
+    ctx.setLineDash(n.kind === "partial" ? [7 * u, 5 * u] : []);
+    path(wavyLine(n.x * 1000, (n.x + n.w) * 1000, (n.y + n.h) * 1000 + 2, 3, seedOf(n.qid) + k), W / 1000, H / 1000);
+    ctx.setLineDash([]); ctx.globalAlpha = 1;
+    // The comment, wrapped like the screen version, slightly tilted, with a soft white edge so it reads on lines.
+    const size = NOTE_SIZE * W, lh = size * 1.25;
+    ctx.font = `${size}px ${HAND}`; ctx.textBaseline = "top";
+    const lines: string[] = [];
+    for (const w of n.text.split(/\s+/)) {
+      const cur = lines.length ? lines[lines.length - 1] : null;
+      if (cur != null && ctx.measureText(`${cur} ${w}`).width <= n.tw * W) lines[lines.length - 1] = `${cur} ${w}`; else lines.push(w);
+    }
+    ctx.save(); ctx.translate(n.tx * W, n.ty * H + lh * 0.1); ctx.rotate(((((seedOf(n.qid) + k) % 2) - 1.8) * Math.PI) / 180);
+    lines.forEach((l, i) => {
+      ctx.lineWidth = size * 0.35; ctx.strokeStyle = "rgba(255,255,255,.8)"; ctx.strokeText(l, 0, i * lh);
+      ctx.fillText(l, 0, i * lh);
+    });
+    ctx.restore(); ctx.strokeStyle = RED;
+  }
+  ctx.lineWidth = 2.6 * u;
+  for (const m of page?.marks ?? []) {
+    const x = m.x * W, y = m.y * H;
+    if (m.kind === "cross") { const s = 0.03 * W / 18; path("M0 0 L18 18 M18 0 L0 18", s, s, x - 0.25 * 18 * s, y - 0.5 * 18 * s); }
+    else { const s = (m.kind === "half" ? 0.034 : 0.042) * W / 28; path("M0 11 L8 20 L26 0", s, s, x - 0.25 * 28 * s, y - 0.65 * 24 * s); }
+  }
+  ctx.lineWidth = 1.9 * u;
+  for (const c of page?.circles ?? []) {
+    const w = 0.056 * W, h = 0.058 * W, x = c.x * W - w / 2, y = c.y * H - h / 2;
+    path(penCircle(50, 50, 44, 46, seedOf(c.qid)), w / 100, h / 100, x, y);
+    ctx.font = `${(c.text.length > 2 ? 0.027 : 0.036) * W}px ${HAND}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(c.text, c.x * W, c.y * H + 0.003 * W); ctx.textAlign = "left";
+  }
+  if (total) {
+    const d = 0.11 * W, cx = 0.86 * W, cy = 0.075 * H;
+    ctx.save(); ctx.translate(cx, cy); ctx.rotate((-4 * Math.PI) / 180);
+    path(penCircle(50, 50, 46, 47, 3.7), d / 100, d / 100, -d / 2, -d / 2);
+    const fs = 0.048 * W;
+    ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
+    ctx.font = `${fs}px ${HAND}`; ctx.fillText(fmtMarks(total.score), 0, -fs * 0.12);
+    ctx.fillRect(-d * 0.36, fs * 0.02, d * 0.72, 1.8 * u);
+    ctx.font = `${fs * 0.78}px ${HAND}`; ctx.fillText(fmtMarks(total.max), 0, fs * 0.78);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+async function pageJpeg(blob: Blob, page: PageMarks | undefined, total: { score: number; max: number } | null, label?: string): Promise<{ bytes: Uint8Array; w: number; h: number }> {
+  const bmp = await createImageBitmap(blob);
+  const k = Math.min(1, MAX_EDGE / Math.max(bmp.width, bmp.height));
+  const W = Math.round(bmp.width * k), H = Math.round(bmp.height * k);
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const ctx = c.getContext("2d")!;
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, W, H); ctx.drawImage(bmp, 0, 0, W, H);
+  bmp.close();
+  drawMarks(ctx, W, H, page, total);
+  if (label) { ctx.font = `${Math.round(W / 70)}px sans-serif`; ctx.fillStyle = "#73737f"; ctx.textBaseline = "top"; ctx.fillText(label, W / 50, H / 100); }
+  const out = await new Promise<Blob>((ok, bad) => c.toBlob((b) => (b ? ok(b) : bad(new Error("Couldn't draw a page"))), "image/jpeg", 0.86));
+  return { bytes: new Uint8Array(await out.arrayBuffer()), w: W, h: H };
+}
+
 /** The corrected answer sheets as one PDF: one student, or a whole class one after another. */
 export async function markedCopyPdf(sheets: MarkedSheet[], title: string): Promise<Blob> {
-  const { PDFDocument, StandardFonts, rgb } = await import("pdf-lib");
+  const { PDFDocument } = await import("pdf-lib");
+  await Promise.all([document.fonts.load(`40px Kalam`), document.fonts.ready]).catch(() => undefined);
   const doc = await PDFDocument.create();
   doc.setTitle(title);
-  const font = await doc.embedFont(StandardFonts.HelveticaBold);
-  const red = rgb(RED.r, RED.g, RED.b);
   let pagesAdded = 0;
   for (const { pages, layout, total, label } of sheets) {
-  let first = true;
-  for (const [i, blob] of pages.entries()) {
-    if (!blob) continue;
-    const { bytes, png } = await toJpegBytes(blob);
-    const img = png ? await doc.embedPng(bytes) : await doc.embedJpg(bytes);
-    const W = 595, H = (img.height / img.width) * W; // A4 width, keep the photo's shape
-    const page = doc.addPage([W, H]);
-    page.drawImage(img, { x: 0, y: 0, width: W, height: H });
-    pagesAdded++;
-    if (label) page.drawText(label, { x: 12, y: H - 14, size: 8, font, color: rgb(0.45, 0.45, 0.5) });
-    const at = (fx: number, fy: number) => ({ x: fx * W, y: H - fy * H });
-    const s = W / 600; // scale for marks
-    for (const m of layout[i]?.marks ?? []) {
-      const p = at(m.x, m.y);
-      if (m.kind === "cross") page.drawSvgPath(CROSS, { x: p.x, y: p.y + 9 * s * 1.1, scale: s * 1.1, borderColor: red, borderWidth: 2.4 });
-      else page.drawSvgPath(TICK, { x: p.x, y: p.y + 10 * s * (m.kind === "half" ? 0.8 : 1.1), scale: s * (m.kind === "half" ? 0.8 : 1.1), borderColor: red, borderWidth: 2.4 });
+    let first = true;
+    for (const [i, blob] of pages.entries()) {
+      if (!blob) continue;
+      const jpg = await pageJpeg(blob, layout[i], first ? total : null, label);
+      const img = await doc.embedJpg(jpg.bytes);
+      const W = 595, H = (jpg.h / jpg.w) * W; // A4 width, keep the photo's shape
+      doc.addPage([W, H]).drawImage(img, { x: 0, y: 0, width: W, height: H });
+      pagesAdded++; first = false;
     }
-    for (const n of layout[i]?.notes ?? []) {
-      const a = at(n.x, n.y + n.h), size = 9.5 * s;
-      page.drawLine({ start: a, end: { x: a.x + n.w * W, y: a.y }, thickness: 1.4, color: red, opacity: 0.8 });
-      // Standard PDF fonts only have Latin letters: keep ASCII, swap the rest for close equivalents.
-      const txt = n.text.replace(/\$/g, "").replace(/[−–—]/g, "-").replace(/[^\x20-\x7E]/g, "?");
-      page.drawText(txt, { x: Math.min(a.x, W - font.widthOfTextAtSize(txt, size) - 6), y: a.y - size - 2, size, font, color: red });
-    }
-    for (const c of layout[i]?.circles ?? []) {
-      const p = at(c.x, c.y), r = 15 * s, size = 13 * s;
-      page.drawEllipse({ x: p.x, y: p.y, xScale: r, yScale: r * 0.92, borderColor: red, borderWidth: 1.8 });
-      page.drawText(c.text, { x: p.x - font.widthOfTextAtSize(c.text, size) / 2, y: p.y - size * 0.35, size, font, color: red });
-    }
-    if (first) {
-      const p = at(0.86, 0.075), r = 32 * s, size = 20 * s;
-      const top = String(total.score), bottom = String(total.max);
-      page.drawEllipse({ x: p.x, y: p.y, xScale: r, yScale: r * 0.92, borderColor: red, borderWidth: 2.2 });
-      page.drawText(top, { x: p.x - font.widthOfTextAtSize(top, size) / 2, y: p.y + 3 * s, size, font, color: red });
-      page.drawLine({ start: { x: p.x - r * 0.6, y: p.y }, end: { x: p.x + r * 0.6, y: p.y }, thickness: 1.6, color: red });
-      page.drawText(bottom, { x: p.x - font.widthOfTextAtSize(bottom, size * 0.8) / 2, y: p.y - 17 * s, size: size * 0.8, font, color: red });
-      first = false;
-    }
-  }
   }
   if (!pagesAdded) throw new Error("This answer sheet has no pages that can be marked (old PDF upload). Re-upload it as photos or PDF to get a marked copy.");
   const out = await doc.save();

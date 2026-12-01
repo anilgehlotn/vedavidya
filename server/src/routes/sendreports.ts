@@ -6,7 +6,7 @@ import { all, one, run, uid } from "../db.js";
 import { staff } from "../auth.js";
 import { enqueueJob, PermanentError, registerJob } from "../lib/jobs.js";
 import { emailConfigured, emailFrom, escapeHtml, looksLikeEmail, sendEmail } from "../lib/email.js";
-import { loadTestReport, pdfName, studentReportPdf } from "../reports.js";
+import { loadTestReport, pdfName, studentReportWithSheet } from "../reports.js";
 import { withSubtopics } from "./reports.js";
 import { rateLimit } from "../ratelimit.js";
 
@@ -32,7 +32,7 @@ registerJob<{ send_id: string }>("send_report", {
     const r = loadTestReport(s.test_id, s.org_id);
     const st = r?.results.find((x) => x.attemptId === s.attempt_id);
     if (!r || !st) throw new PermanentError("This student's sheet isn't marked any more.");
-    const pdf = await pdfBuffer(studentReportPdf(r, [s.attempt_id]));
+    const pdf = await pdfBuffer(await studentReportWithSheet(r, s.attempt_id));
     const token = one<{ token: string }>("SELECT token FROM share_tokens WHERE attempt_id = ?", s.attempt_id)?.token;
     const link = token ? `${APP_URL()}/report/${token}` : null;
     const staffReply = one<{ email: string | null }>("SELECT u.email FROM report_sends r JOIN users u ON u.id = r.created_by WHERE r.id = ?", send_id)?.email ?? null; // replies go to the teacher who sent it

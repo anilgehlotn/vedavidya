@@ -3,7 +3,7 @@
 // Used by teachers and students (after publishing) and on the parent's shared report link.
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Question, Section, SheetEvaluation } from "../../lib/types";
-import { fmtMarks, hasPositions, layoutMarks, type MarkKind } from "../../lib/marks";
+import { fmtMarks, hasPositions, layoutMarks, penCircle, seedOf, wavyLine, type MarkKind } from "../../lib/marks";
 import { Modal } from "../../components/ui";
 import { MathText } from "../../components/MathText";
 import { MISTAKES } from "./Insights";
@@ -114,19 +114,25 @@ export function SheetView(p: SheetViewProps) {
                   : <img src={url} alt={`Answer sheet page ${i + 1}`} />}
                 {!isPdf && url && <>
                   {layout[i].boxes.filter((b) => b.qid === sel).map((b) => <div key={b.qid} className="mk-box" style={{ top: `${b.top * 100}%`, height: `${Math.max(2, (b.bottom - b.top) * 100)}%` }} />)}
+                  {layout[i].notes.length > 0 && (
+                    <svg className="mk-lines" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden>
+                      {layout[i].notes.map((n, k) => <path key={k} className={`mk-under mk-under-${n.kind}`} d={wavyLine(n.x * 1000, (n.x + n.w) * 1000, (n.y + n.h) * 1000 + 2, 3, seedOf(n.qid) + k)} />)}
+                    </svg>
+                  )}
                   {layout[i].notes.map((n, k) => (
-                    <span key={`n${k}`} className={`mk-note mk-note-${n.kind}`} style={{ left: `${n.x * 100}%`, top: `${n.y * 100}%`, width: `${n.w * 100}%`, height: `${n.h * 100}%` }}>
-                      <span className="mk-note-text" style={{ top: `calc(100% + 2px)` }}>{n.text.replace(/\$/g, "")}</span>
-                    </span>
+                    <span key={`n${k}`} className={`mk-note-text ${n.side ? "one-line" : ""}`} style={{ left: `${n.tx * 100}%`, top: `${n.ty * 100}%`, maxWidth: `${n.tw * 100}%`, transform: `rotate(${((seedOf(n.qid) + k) % 2) - 1.8}deg)` }}>{n.text}</span>
                   ))}
                   {layout[i].marks.map((m) => <span key={`m${m.qid}`} className={`mk mk-${m.kind}`} style={{ left: `${m.x * 100}%`, top: `${m.y * 100}%` }}><MarkSvg kind={m.kind} /></span>)}
                   {layout[i].circles.map((c) => (
                     <span key={`c${c.qid}`} className="mk-wrap" style={{ left: `${c.x * 100}%`, top: `${c.y * 100}%` }}>
-                      <button type="button" className={`mk-circle ${sel === c.qid ? "on" : ""}`} onClick={() => pick(c.qid, false)} aria-label={`Question ${order.indexOf(c.qid) + 1}: ${c.text} marks`}>{c.text}</button>
+                      <button type="button" className={`mk-circle ${sel === c.qid ? "on" : ""}`} onClick={() => pick(c.qid, false)} aria-label={`Question ${order.indexOf(c.qid) + 1}: ${c.text} marks`}>
+                        <svg viewBox="0 0 100 100" aria-hidden><path d={penCircle(50, 50, 44, 46, seedOf(c.qid))} /></svg><span className={c.text.length > 2 ? "long" : ""}>{c.text}</span>
+                      </button>
                       <button type="button" className="mk-ai" onClick={() => pick(c.qid, false)} aria-label="Show feedback">✦</button>
                     </span>
                   ))}
-                  {i === 0 && <span className="mk-total" style={{ left: "86%", top: "7.5%" }}><b>{fmtMarks(p.score)}</b><i /><b>{fmtMarks(p.max)}</b></span>}
+                  {i === 0 && <span className="mk-total" style={{ left: "86%", top: "7.5%" }}>
+                    <svg viewBox="0 0 100 100" aria-hidden><path d={penCircle(50, 50, 46, 47, 3.7)} /></svg><b>{fmtMarks(p.score)}</b><i /><b>{fmtMarks(p.max)}</b></span>}
                 </>}
               </div>
             );

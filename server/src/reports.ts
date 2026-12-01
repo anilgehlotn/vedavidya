@@ -3,8 +3,12 @@
 import PDFDocument from "pdfkit";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import sharp from "sharp";
+import * as fontkit from "fontkit";
 import { all, json, one } from "./db.js";
 import type { Question, Section, SheetEvaluation, ReteachBrief } from "./ai/schemas.js";
+import { storage } from "./lib/storage.js";
+import { fmtMarks, layoutMarks, NOTE_SIZE, penCircle, seedOf, wavyLine } from "./lib/sheetMarks.js";
 
 const FONTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../fonts");
 const C = { ink: "#17171c", ink2: "#55555f", muted: "#8b8b96", line: "#e4e4ea", soft: "#f4f4f7", coral: "#ff6a4c", coralDark: "#e4522f", coralSoft: "#ffece6",
@@ -39,7 +43,7 @@ export interface StudentResult {
 }
 export interface TestReport {
   org: string; test: { id: string; title: string; subject: string | null; date: string | null; mode: string; batches: string; published: boolean };
-  questions: Question[]; results: StudentResult[]; unmarked: { name: string; roll: string | null; batch: string | null; status: string }[];
+  questions: Question[]; sections: Section[]; results: StudentResult[]; unmarked: { name: string; roll: string | null; batch: string | null; status: string }[];
   classAvg: number; topicAvg: Map<string, number>; brief: ReteachBrief | null; totalMarks: number;
 }
 
@@ -75,7 +79,8 @@ export function loadTestReport(testId: string, orgId: string): TestReport | null
       (SELECT group_concat(b.name, ', ') FROM test_batches tb JOIN batches b ON b.id = tb.batch_id WHERE tb.test_id = t.id) AS batch_names
     FROM tests t JOIN orgs o ON o.id = t.org_id LEFT JOIN question_papers p ON p.id = t.paper_id WHERE t.id = ? AND t.org_id = ?`, testId, orgId);
   if (!t) return null;
-  const questions = json<Section[]>(t.sections, []).flatMap((s) => s.questions);
+  const sections = json<Section[]>(t.sections, []);
+  const questions = sections.flatMap((s) => s.questions);
   const rows = all<any>(`SELECT a.id, a.status, a.score, a.max_score, a.evaluation, a.reviewed, u.id AS student_id, u.name,
       (SELECT e.roll_no FROM enrollments e JOIN test_batches tb ON tb.batch_id = e.batch_id AND tb.test_id = a.test_id WHERE e.student_id = a.student_id LIMIT 1) AS roll_no,
       (SELECT b.name FROM enrollments e JOIN test_batches tb ON tb.batch_id = e.batch_id AND tb.test_id = a.test_id JOIN batches b ON b.id = e.batch_id WHERE e.student_id = a.student_id LIMIT 1) AS batch
@@ -101,7 +106,7 @@ export function loadTestReport(testId: string, orgId: string): TestReport | null
   return {
     org: t.org_name, totalMarks: t.total_marks ?? 0,
     test: { id: t.id, title: t.title, subject: t.subject || null, date: t.scheduled_at || t.created_at, mode: t.mode, batches: t.batch_names ?? "", published: Boolean(t.results_published) },
-    questions, results, unmarked, brief: json<ReteachBrief | null>(t.brief, null),
+    questions, sections, results, unmarked, brief: json<ReteachBrief | null>(t.brief, null),
     classAvg: results.length ? Math.round(results.reduce((s, r) => s + r.pct, 0) / results.length) : 0, topicAvg,
   };
 }
@@ -125,6 +130,7 @@ function newDoc(title: string): Doc {
   const doc = new PDFDocument({ size: "A4", margins: { top: 48, bottom: 56, left: L, right: L }, bufferPages: true, info: { Title: title, Author: "Veda Vidya" } });
   doc.registerFont("R", path.join(FONTS, "DejaVuSans.ttf"));
   doc.registerFont("B", path.join(FONTS, "DejaVuSans-Bold.ttf"));
+  doc.registerFont("H", path.join(FONTS, "Kalam-Regular.ttf"));
   doc.font("R").fontSize(9.5).fillColor(C.ink);
   return doc;
 }
@@ -299,10 +305,131 @@ function drawStudent(doc: Doc, r: TestReport, s: StudentResult) {
   bullets(doc, plan.map((p, i) => `${i + 1}.  ${p}`), C.coral, L, W, false);
 }
 
-export function studentReportPdf(r: TestReport, attemptIds: string[]): Doc {
+// ---------------------------------------------------------------- the corrected answer sheet
+
+/** One answer-sheet page, ready to place in the PDF. */
+export interface SheetPage { jpg: Buffer; w: number; h: number }
+const SHEET_EDGE = 1500; // px: sharp enough to read, small enough to email
+
+/** The student's answer-sheet photos (PDF uploads can't be drawn on, so they are left out as null). */
+export async function loadSheetPages(attemptId: string): Promise<(SheetPage | null)[]> {
+  const files = json<string[]>(one<{ files: string | null }>("SELECT files FROM attempts WHERE id = ?", attemptId)?.files ?? null, []);
+  return Promise.all(files.map(async (f) => {
+    if (/\.pdf$/i.test(f)) return null;
+    try {
+      const { data, info } = await sharp(await storage.read(f), { failOn: "none", limitInputPixels: 80_000_000 })
+        .resize({ width: SHEET_EDGE, height: SHEET_EDGE, fit: "inside", withoutEnlargement: true }).flatten({ background: "#ffffff" })
+        .jpeg({ quality: 78, mozjpeg: true }).toBuffer({ resolveWithObject: true });
+      return { jpg: data, w: info.width, h: info.height };
+    } catch { return null; }
+  }));
+}
+
+const PEN = "#e0302a";
+const kalam = fontkit.openSync(path.join(FONTS, "Kalam-Regular.ttf")) as unknown as { hasGlyphForCodePoint(c: number): boolean };
+/** Handwriting runs: Kalam where it has the letter, the plain font for the rest (Greek letters like θ). */
+const handRuns = (s: string) => {
+  const runs: { font: "H" | "R"; text: string }[] = [];
+  for (const ch of s) {
+    const font = /\s/.test(ch) || kalam.hasGlyphForCodePoint(ch.codePointAt(0)!) ? "H" : "R";
+    const last = runs[runs.length - 1];
+    if (last?.font === font) last.text += ch; else runs.push({ font, text: ch });
+  }
+  return runs;
+};
+function handText(doc: Doc, s: string, x: number, y: number, size: number, o: { width?: number; align?: "center"; color?: string; halo?: boolean } = {}) {
+  const runs = handRuns(s);
+  // Every run sits on the same alphabetic baseline, so a θ in the plain font lines up with the handwriting.
+  const opts = (last: boolean) => ({ width: o.width, align: o.align, lineGap: -size * 0.2, continued: !last, lineBreak: o.width != null, baseline: "alphabetic" as const });
+  y += size * 1.02;
+  const write = (mode: "halo" | "ink") => {
+    doc.save();
+    if (mode === "halo") doc.lineWidth(size * 0.3).strokeColor("#ffffff").strokeOpacity(0.8).lineJoin("round");
+    else doc.fillColor(o.color ?? PEN);
+    runs.forEach((r, i) => {
+      doc.font(r.font).fontSize(r.font === "H" ? size : size * 0.82);
+      const extra = mode === "halo" ? { stroke: true, fill: false } : {};
+      if (i === 0) doc.text(r.text, x, y, { ...opts(i === runs.length - 1), ...extra }); else doc.text(r.text, { ...opts(i === runs.length - 1), ...extra });
+    });
+    doc.restore();
+  };
+  if (o.halo) write("halo");
+  write("ink");
+}
+/** Strokes an SVG path given in its own units, scaled to (sx, sy) and moved to (ox, oy), with a pen of `width` points. */
+function pen(doc: Doc, d: string, sx: number, sy: number, ox: number, oy: number, width: number, opts: { dash?: number; opacity?: number } = {}) {
+  doc.save().translate(ox, oy).scale(sx, sy);
+  doc.path(d).lineWidth(width / Math.max(sx, sy)).lineCap("round").lineJoin("round").strokeColor(PEN).strokeOpacity(opts.opacity ?? 1);
+  if (opts.dash) doc.dash(opts.dash / Math.max(sx, sy), { space: (opts.dash * 0.7) / Math.max(sx, sy) });
+  doc.stroke().undash().restore();
+}
+
+/** The student's own pages with the teacher-style corrections: ticks, crosses, circled marks, red comments and
+ *  the circled total (same layout as the on-screen sheet). One A4 page per answer-sheet page. */
+function drawSheet(doc: Doc, r: TestReport, s: StudentResult, pages: (SheetPage | null)[]) {
+  const layout = layoutMarks(s.ev, pages.length, r.sections);
+  const shown = pages.map((p, i) => [p, i] as const).filter(([p]) => p);
+  let first = true;
+  for (const [n, [p, i]] of shown.entries()) {
+    doc.addPage();
+    txt(doc, `Corrected answer sheet${shown.length > 1 ? `  ·  page ${n + 1} of ${shown.length}` : ""}`, { font: "B", size: 11 });
+    txt(doc, `${s.name}  ·  ${r.test.title}`, { size: 8.5, color: C.muted });
+    doc.y += 6;
+    const top = doc.y, maxH = BOTTOM - top - 4;
+    const k = Math.min(W / p!.w, maxH / p!.h);
+    const dw = p!.w * k, dh = p!.h * k, x0 = L + (W - dw) / 2, y0 = top;
+    doc.image(p!.jpg, x0, y0, { width: dw, height: dh });
+    doc.rect(x0, y0, dw, dh).lineWidth(0.5).strokeColor(C.line).stroke();
+    const X = (f: number) => x0 + f * dw, Y = (f: number) => y0 + f * dh, u = dw / 600;
+    const pm = layout[i];
+    const bottom = doc.page.margins.bottom;
+    doc.page.margins.bottom = 0; // marks near the foot of the page must not start a new page
+    for (const [kk, nt] of pm.notes.entries()) {
+      pen(doc, wavyLine(nt.x * 1000, (nt.x + nt.w) * 1000, (nt.y + nt.h) * 1000 + 2, 3, seedOf(nt.qid) + kk), dw / 1000, dh / 1000, x0, y0, 2.2 * u,
+        { dash: nt.kind === "partial" ? 7 * u : 0, opacity: nt.kind === "note" ? 0.5 : 0.85 });
+      const size = NOTE_SIZE * dw;
+      doc.save().rotate((((seedOf(nt.qid) + kk) % 2) - 1.8), { origin: [X(nt.tx), Y(nt.ty)] });
+      handText(doc, nt.text, X(nt.tx), Y(nt.ty) - size * 0.12, size, { width: nt.tw * dw + 2, halo: true });
+      doc.restore();
+    }
+    for (const m of pm.marks) {
+      if (m.kind === "cross") { const sc = (0.03 * dw) / 18; pen(doc, "M0 0 L18 18 M18 0 L0 18", sc, sc, X(m.x) - 4.5 * sc, Y(m.y) - 9 * sc, 2.6 * u); }
+      else { const sc = ((m.kind === "half" ? 0.034 : 0.042) * dw) / 28; pen(doc, "M0 11 L8 20 L26 0", sc, sc, X(m.x) - 7 * sc, Y(m.y) - 15.6 * sc, 2.6 * u); }
+    }
+    for (const c of pm.circles) {
+      const w = 0.056 * dw, h = 0.058 * dw;
+      pen(doc, penCircle(50, 50, 44, 46, seedOf(c.qid)), w / 100, h / 100, X(c.x) - w / 2, Y(c.y) - h / 2, 1.9 * u);
+      const size = (c.text.length > 2 ? 0.027 : 0.036) * dw;
+      handText(doc, c.text, X(c.x) - w, Y(c.y) - size * 0.72, size, { width: w * 2, align: "center" });
+    }
+    if (first) {
+      const d = 0.11 * dw, cx = X(0.86), cy = Y(0.075), fs = 0.048 * dw;
+      doc.save().rotate(-4, { origin: [cx, cy] });
+      pen(doc, penCircle(50, 50, 46, 47, 3.7), d / 100, d / 100, cx - d / 2, cy - d / 2, 1.9 * u);
+      handText(doc, fmtMarks(s.score), cx - d, cy - fs * 1.16, fs, { width: d * 2, align: "center" });
+      doc.rect(cx - d * 0.36, cy + fs * 0.02, d * 0.72, 1.8 * u).fill(PEN);
+      handText(doc, fmtMarks(s.max), cx - d, cy + fs * 0.08, fs * 0.78, { width: d * 2, align: "center" });
+      doc.restore();
+      first = false;
+    }
+    doc.page.margins.bottom = bottom;
+  }
+}
+
+/** One student's report card, with their corrected answer sheet at the end (photo uploads only). */
+export async function studentReportWithSheet(r: TestReport, attemptId: string): Promise<Doc> {
+  return studentReportPdf(r, [attemptId], new Map([[attemptId, await loadSheetPages(attemptId)]]));
+}
+
+export function studentReportPdf(r: TestReport, attemptIds: string[], sheets?: Map<string, (SheetPage | null)[]>): Doc {
   const list = r.results.filter((s) => attemptIds.includes(s.attemptId)).sort((a, b) => (Number(a.roll) || 1e9) - (Number(b.roll) || 1e9) || a.name.localeCompare(b.name));
   const doc = newDoc(list.length === 1 ? `${list[0].name} - ${r.test.title}` : `${r.test.title} - student reports`);
-  list.forEach((s, i) => { if (i) doc.addPage(); drawStudent(doc, r, s); });
+  list.forEach((s, i) => {
+    if (i) doc.addPage();
+    drawStudent(doc, r, s);
+    const pages = sheets?.get(s.attemptId);
+    if (pages?.some(Boolean)) drawSheet(doc, r, s, pages);
+  });
   footers(doc, `${r.org} · ${r.test.title} · Student report · Marked with Veda Vidya`);
   return doc;
 }
