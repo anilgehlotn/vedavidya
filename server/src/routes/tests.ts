@@ -198,16 +198,17 @@ testRoutes.get("/tests/:id", staff, (req, res) => {
   if (t.results_published)
     for (const m of all<{ id: string }>("SELECT a.id FROM attempts a WHERE a.test_id = ? AND a.score IS NOT NULL AND NOT EXISTS (SELECT 1 FROM share_tokens s WHERE s.attempt_id = a.id)", t.id))
       run("INSERT OR IGNORE INTO share_tokens (token, attempt_id) VALUES (?, ?)", crypto.randomBytes(12).toString("base64url"), m.id);
-  const attempts = all<any>(`SELECT a.id, a.status, a.score, a.max_score, a.error, a.reviewed, a.files, a.submitted_at, a.evaluation,
+  const attempts = all<any>(`SELECT a.id, a.status, a.score, a.max_score, a.error, a.reviewed, a.files, a.submitted_at,
+      CASE WHEN a.reviewed = 0 AND a.evaluation IS NOT NULL AND json_valid(a.evaluation)
+        THEN (SELECT count(*) FROM json_each(a.evaluation, '$.questions') WHERE json_extract(value, '$.needs_review') IN (1, 'true')) ELSE 0 END AS checks,
       (SELECT d.status FROM documents d WHERE d.attempt_id = a.id AND d.status IN ('queued','processing') ORDER BY d.created_at DESC LIMIT 1) AS processing,
       u.id AS student_id, u.name AS student_name, u.phone, e.parent_phone, e.roll_no, b.name AS batch_name,
       (SELECT token FROM share_tokens s WHERE s.attempt_id = a.id) AS share_token
     FROM attempts a JOIN users u ON u.id = a.student_id
     LEFT JOIN enrollments e ON e.student_id = u.id LEFT JOIN batches b ON b.id = e.batch_id
     WHERE a.test_id = ? ORDER BY b.name, CAST(e.roll_no AS INTEGER), u.name`, t.id)
-    .map(({ evaluation, ...a }) => ({ ...a, files: json<string[]>(a.files, []).length,
-      // Answers the teacher should look at (cleared once the sheet is reviewed).
-      checks: a.reviewed ? 0 : (json<SheetEvaluation | null>(evaluation, null)?.questions ?? []).filter((q) => (q as CheckedQ).needs_review).length }));
+    // checks: answers the teacher should look at (cleared once the sheet is reviewed).
+    .map((a) => ({ ...a, files: json<string[]>(a.files, []).length }));
   const paper = paperFor(t.id);
   // Whole-class uploads (scans / ZIPs) and how far their processing has got.
   const uploads = all<any>("SELECT id, title, status, error, pages, size, created_at FROM documents WHERE test_id = ? AND purpose = 'class_sheets' ORDER BY created_at DESC", t.id);
@@ -723,12 +724,15 @@ async function runEvaluation(attemptId: string) {
   }
 }
 
-// Marking runs as background jobs: up to EVAL_CONCURRENCY sheets at once, 3 tries with backoff.
+// Marking runs as background jobs: up to EVAL_CONCURRENCY sheets at once (institutes take turns), 3 tries with
+// backoff; when Claude is busy the sheet waits in the queue without losing a try.
 registerJob<{ attempt_id: string; org_id?: string; charge_ref?: string | null }>("mark_attempt", {
-  concurrency: Number(process.env.EVAL_CONCURRENCY ?? 3),
+  concurrency: Math.max(1, Number(process.env.EVAL_CONCURRENCY ?? 16)),
   run: ({ attempt_id }) => runEvaluation(attempt_id),
-  onRetry: ({ attempt_id }, message, job, wait) =>
-    run("UPDATE attempts SET status = 'evaluating', error = ? WHERE id = ?", `Try ${job.attempts} of ${job.max_attempts} failed (${message}). Trying again in ${Math.round(wait)} s.`, attempt_id),
+  onRetry: ({ attempt_id }, message, job, wait, busy) =>
+    run("UPDATE attempts SET status = 'evaluating', error = ? WHERE id = ?", busy
+      ? `Claude is busy right now, so this sheet is waiting its turn. It will be marked automatically (next try in about ${Math.round(wait)} s).`
+      : `Try ${job.attempts} of ${job.max_attempts} failed (${message}). Trying again in ${Math.round(wait)} s.`, attempt_id),
   onFail: ({ attempt_id, org_id, charge_ref }, message) => {
     run("UPDATE attempts SET status = 'failed', error = ? WHERE id = ?", message, attempt_id);
     refund(org_id, charge_ref, "Refund: the sheet couldn't be marked");
@@ -777,27 +781,46 @@ testRoutes.get("/attempts/:id", (req, res) => {
     paper: u.role === "student" ? paperForViewer(a.test_id) : paperFor(a.test_id), report: reportFacts(a) });
 });
 
+type TopicTally = Map<string, { got: number; max: number }>;
+const tallyTopics = (ev: SheetEvaluation | null, topicOf: Map<string, string>, into: TopicTally) => {
+  for (const q of ev?.questions ?? []) {
+    const k = topicOf.get(q.question_id); if (!k) continue;
+    const t = into.get(k) ?? { got: 0, max: 0 }; t.got += Math.max(0, q.marks_awarded); t.max += q.max_marks; into.set(k, t);
+  }
+};
+/** Whole-class numbers for a test's report cards (scores and topic totals). Reading every marked sheet is the slow
+ *  part, so it's cached: refreshed when any mark, sheet or the paper changes, and at least once a minute. When 500
+ *  students open their reports together, the class is read once instead of 500 times. */
+const classCache = new Map<string, { sig: string; at: number; scored: { score: number; max_score: number }[]; cls: TopicTally; topicOf: Map<string, string> }>();
+function classStats(testId: string) {
+  const sig = JSON.stringify(one(`SELECT count(*) n, total(score) s, max(coalesce(evaluated_at, '')) e, total(reviewed) r,
+      (SELECT p.updated_at FROM tests t JOIN question_papers p ON p.id = t.paper_id WHERE t.id = ?) pu
+    FROM attempts WHERE test_id = ? AND score IS NOT NULL AND max_score > 0`, testId, testId));
+  const hit = classCache.get(testId);
+  if (hit && hit.sig === sig && Date.now() - hit.at < 60_000) return hit;
+  const rows = all<{ score: number; max_score: number; evaluation: string }>(
+    "SELECT score, max_score, evaluation FROM attempts WHERE test_id = ? AND score IS NOT NULL AND max_score > 0", testId);
+  const qs = paperFor(testId)?.sections.flatMap((x) => x.questions) ?? [];
+  const topicOf = new Map(qs.map((q) => [q.id, q.topic || "Other"]));
+  const cls: TopicTally = new Map();
+  for (const x of rows) tallyTopics(json<SheetEvaluation | null>(x.evaluation, null), topicOf, cls);
+  const entry = { sig, at: Date.now(), scored: rows.map((r) => ({ score: r.score, max_score: r.max_score })), cls, topicOf };
+  if (classCache.size > 200) classCache.delete(classCache.keys().next().value!);
+  classCache.set(testId, entry);
+  return entry;
+}
+
 /** Report card facts: class rank, class average, topic-wise marks (student vs class) and a few badges. */
 function reportFacts(a: { id: string; test_id: string; student_id: string; score: number | null; max_score: number | null; evaluation: string | null }) {
   const info = one<{ roll_no: string | null; batch_name: string | null; d: string; subject: string | null }>(`SELECT e.roll_no, b.name AS batch_name, coalesce(t.scheduled_at, t.created_at) AS d,
       coalesce(nullif(trim(t.subject), ''), p.subject) AS subject
     FROM tests t LEFT JOIN question_papers p ON p.id = t.paper_id LEFT JOIN enrollments e ON e.student_id = ? LEFT JOIN batches b ON b.id = e.batch_id WHERE t.id = ?`, a.student_id, a.test_id);
-  const scored = all<{ id: string; score: number; max_score: number; evaluation: string }>(
-    "SELECT id, score, max_score, evaluation FROM attempts WHERE test_id = ? AND score IS NOT NULL AND max_score > 0", a.test_id);
+  const { scored, cls, topicOf } = classStats(a.test_id);
   const pct = (x: { score: number; max_score: number }) => (x.score / x.max_score) * 100;
   const mine = a.score != null && a.max_score ? (a.score / a.max_score) * 100 : null;
   const rank = mine == null ? null : scored.filter((x) => pct(x) > mine + 1e-9).length + 1;
-  const qs = paperFor(a.test_id)?.sections.flatMap((x) => x.questions) ?? [];
-  const topicOf = new Map(qs.map((q) => [q.id, q.topic || "Other"]));
-  const tally = (ev: SheetEvaluation | null, into: Map<string, { got: number; max: number }>) => {
-    for (const q of ev?.questions ?? []) {
-      const k = topicOf.get(q.question_id); if (!k) continue;
-      const t = into.get(k) ?? { got: 0, max: 0 }; t.got += Math.max(0, q.marks_awarded); t.max += q.max_marks; into.set(k, t);
-    }
-  };
-  const me = new Map<string, { got: number; max: number }>(), cls = new Map<string, { got: number; max: number }>();
-  tally(json<SheetEvaluation | null>(a.evaluation, null), me);
-  for (const x of scored) tally(json<SheetEvaluation | null>(x.evaluation, null), cls);
+  const me = new Map<string, { got: number; max: number }>();
+  tallyTopics(json<SheetEvaluation | null>(a.evaluation, null), topicOf, me);
   const topics = [...me.entries()].map(([topic, t]) => ({ topic, got: Math.round(t.got * 2) / 2, max: t.max, pct: t.max ? Math.round((t.got / t.max) * 100) : 0,
     class_pct: cls.get(topic)?.max ? Math.round((cls.get(topic)!.got / cls.get(topic)!.max) * 100) : null }));
   const classAvg = scored.length ? Math.round(scored.reduce((t, x) => t + pct(x), 0) / scored.length) : null;

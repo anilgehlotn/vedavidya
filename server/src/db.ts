@@ -9,7 +9,9 @@ export const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 export const db = new DatabaseSync(path.join(DATA_DIR, "vedavidya.db"));
-db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+// WAL + synchronous=NORMAL: safe against crashes (only the last moment of writes can be lost on a power cut), and much
+// faster when hundreds of students save answers at once. busy_timeout: wait for a lock (e.g. a running backup) instead of failing.
+db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS orgs (

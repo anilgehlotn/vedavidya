@@ -1,6 +1,7 @@
 import "./env.js";
 import express, { type ErrorRequestHandler } from "express";
 import cors from "cors";
+import sharp from "sharp";
 import path from "node:path";
 import fs from "node:fs";
 import { ZodError } from "zod";
@@ -17,11 +18,15 @@ import { sendReportRoutes } from "./routes/sendreports.js";
 import { uploadRoutes, cleanStaleUploads } from "./routes/uploads.js";
 import { adminRoutes } from "./routes/admin.js";
 import { startJobs } from "./lib/jobs.js";
+import { one } from "./db.js";
 import { scheduleBackups } from "./lib/backup.js";
 import { FileProblem } from "./lib/files.js";
 import { CreditError } from "./lib/credits.js";
 
 const PROD = process.env.NODE_ENV === "production";
+// Image work (photos, PDF pages): keep libvips' memory small and one thread per image, so many at once fit in RAM.
+sharp.cache({ memory: 24, files: 0, items: 40 });
+sharp.concurrency(1);
 const app = express();
 app.disable("x-powered-by");
 app.set("trust proxy", 1); // behind Render's proxy: use the real client IP for rate limits
@@ -45,7 +50,10 @@ app.use((_req, res, next) => {
 });
 app.use(express.json({ limit: "2mb" }));
 
-app.get("/api/health", (_req, res) => res.json({ ok: true }));
+// Render's health check: the server answers and the database can be read.
+app.get("/api/health", (_req, res) => {
+  try { one("SELECT 1"); res.json({ ok: true }); } catch { res.status(503).json({ ok: false }); }
+});
 app.use("/api", publicRoutes);
 app.use("/api", requireAuth, demoReadOnly, orgRoutes, paperRoutes, testRoutes, practiceRoutes, reportRoutes, sendReportRoutes, analyticsRoutes, settingsRoutes, uploadRoutes, adminRoutes);
 app.use("/api", (_req, res) => res.status(404).json({ error: "Not found" }));
@@ -82,4 +90,17 @@ setInterval(cleanStaleUploads, 3600_000).unref();
 process.on("unhandledRejection", (err) => console.error("Unhandled rejection:", err));
 
 const port = Number(process.env.PORT ?? 4000);
-app.listen(port, () => console.log(`Veda Vidya API on http://localhost:${port}`));
+const server = app.listen(port, () => console.log(`Veda Vidya API on http://localhost:${port}`));
+// Keep idle connections open longer than Render's proxy does, so it never reuses one the server just closed
+// (that race shows up as random "connection reset" errors under load).
+server.keepAliveTimeout = 75_000;
+server.headersTimeout = 76_000;
+server.requestTimeout = 10 * 60_000; // slow phone uploads of a large piece still finish
+// On deploy/restart: stop taking new requests and let running ones finish (jobs left running are resumed on start).
+let stopping = false;
+for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => {
+  if (stopping) return; stopping = true;
+  console.log(`${sig}: finishing open requests, then stopping`);
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 20_000).unref();
+});

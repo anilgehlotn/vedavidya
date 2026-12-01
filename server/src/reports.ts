@@ -8,9 +8,11 @@ import * as fontkit from "fontkit";
 import { all, json, one } from "./db.js";
 import type { Question, Section, SheetEvaluation, ReteachBrief } from "./ai/schemas.js";
 import { storage } from "./lib/storage.js";
+import { Semaphore } from "./lib/semaphore.js";
 import { fmtMarks, layoutMarks, NOTE_SIZE, penCircle, seedOf, wavyLine } from "./lib/sheetMarks.js";
 
 const FONTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../fonts");
+const KALAM = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../assets/fonts/Kalam-Regular.ttf"); // OFL, bundled
 const C = { ink: "#17171c", ink2: "#55555f", muted: "#8b8b96", line: "#e4e4ea", soft: "#f4f4f7", coral: "#ff6a4c", coralDark: "#e4522f", coralSoft: "#ffece6",
   green: "#12804e", greenSoft: "#e3f5ea", amber: "#a66500", amberSoft: "#fff3d1", red: "#e0452b", redSoft: "#fdebe6", blue: "#1f6fd1", violet: "#7b61ff" };
 
@@ -73,8 +75,29 @@ function analyse(ev: SheetEvaluation, questions: Question[]) {
   return { rows, topics: topicList, lost };
 }
 
-/** Everything both reports need for one test. Returns null if the test isn't in this institute. */
+/** Everything both reports need for one test. Returns null if the test isn't in this institute.
+ *  Analysing a whole class is the slow part of every report (a parent's PDF needs the class rank and averages), so
+ *  the result is cached per test and rebuilt when anything in it changes (marks, sheets, the paper, the test, the
+ *  roster), and at least once a minute. Treat the result as read-only: it is shared between requests. */
+const reportCache = new Map<string, { sig: string; at: number; report: TestReport }>();
 export function loadTestReport(testId: string, orgId: string): TestReport | null {
+  const sig = JSON.stringify(one(`SELECT t.org_id, t.title, t.subject, t.scheduled_at, t.results_published, length(t.brief) b, p.updated_at pu, length(p.sections) ps,
+      (SELECT json_array(count(*), count(a.score), total(a.score), max(coalesce(a.evaluated_at, '')), max(coalesce(a.submitted_at, '')), group_concat(a.status, ''),
+         total(a.reviewed)) FROM attempts a WHERE a.test_id = t.id) a,
+      (SELECT json_array(count(*), max(e.rowid)) FROM test_batches tb JOIN enrollments e ON e.batch_id = tb.batch_id WHERE tb.test_id = t.id) r
+    FROM tests t LEFT JOIN question_papers p ON p.id = t.paper_id WHERE t.id = ?`, testId));
+  const key = `${orgId}|${testId}`; // only ever served back to the same institute
+  const hit = reportCache.get(key);
+  if (hit && hit.sig === sig && Date.now() - hit.at < 60_000) return hit.report;
+  const report = computeTestReport(testId, orgId);
+  if (report) {
+    if (reportCache.size > 30) reportCache.delete(reportCache.keys().next().value!);
+    reportCache.set(key, { sig, at: Date.now(), report });
+  }
+  return report;
+}
+
+function computeTestReport(testId: string, orgId: string): TestReport | null {
   const t = one<any>(`SELECT t.*, o.name AS org_name, p.sections, p.total_marks,
       (SELECT group_concat(b.name, ', ') FROM test_batches tb JOIN batches b ON b.id = tb.batch_id WHERE tb.test_id = t.id) AS batch_names
     FROM tests t JOIN orgs o ON o.id = t.org_id LEFT JOIN question_papers p ON p.id = t.paper_id WHERE t.id = ? AND t.org_id = ?`, testId, orgId);
@@ -130,7 +153,7 @@ function newDoc(title: string): Doc {
   const doc = new PDFDocument({ size: "A4", margins: { top: 48, bottom: 56, left: L, right: L }, bufferPages: true, info: { Title: title, Author: "Veda Vidya" } });
   doc.registerFont("R", path.join(FONTS, "DejaVuSans.ttf"));
   doc.registerFont("B", path.join(FONTS, "DejaVuSans-Bold.ttf"));
-  doc.registerFont("H", path.join(FONTS, "Kalam-Regular.ttf"));
+  doc.registerFont("H", KALAM);
   doc.font("R").fontSize(9.5).fillColor(C.ink);
   return doc;
 }
@@ -310,6 +333,7 @@ function drawStudent(doc: Doc, r: TestReport, s: StudentResult) {
 /** One answer-sheet page, ready to place in the PDF. */
 export interface SheetPage { jpg: Buffer; w: number; h: number }
 const SHEET_EDGE = 1500; // px: sharp enough to read, small enough to email
+const SHEET_KEEP_BYTES = 900 * 1024; // photos up to this size go into the PDF unchanged
 
 /** The student's answer-sheet photos (PDF uploads can't be drawn on, so they are left out as null). */
 export async function loadSheetPages(attemptId: string): Promise<(SheetPage | null)[]> {
@@ -317,16 +341,22 @@ export async function loadSheetPages(attemptId: string): Promise<(SheetPage | nu
   return Promise.all(files.map(async (f) => {
     if (/\.pdf$/i.test(f)) return null;
     try {
-      const { data, info } = await sharp(await storage.read(f), { failOn: "none", limitInputPixels: 80_000_000 })
+      const buf = await storage.read(f);
+      // Uploaded photos are already stored as upright JPEGs: use them as they are unless they are big (fast, and
+      // no quality lost). Big ones are shrunk with plain (fast) JPEG settings.
+      const meta = await sharp(buf).metadata();
+      if (meta.format === "jpeg" && (meta.orientation ?? 1) === 1 && buf.length <= SHEET_KEEP_BYTES && meta.width && meta.height)
+        return { jpg: buf, w: meta.width, h: meta.height };
+      const { data, info } = await sharp(buf, { failOn: "none", limitInputPixels: 80_000_000 }).rotate()
         .resize({ width: SHEET_EDGE, height: SHEET_EDGE, fit: "inside", withoutEnlargement: true }).flatten({ background: "#ffffff" })
-        .jpeg({ quality: 78, mozjpeg: true }).toBuffer({ resolveWithObject: true });
+        .jpeg({ quality: 75 }).toBuffer({ resolveWithObject: true });
       return { jpg: data, w: info.width, h: info.height };
     } catch { return null; }
   }));
 }
 
 const PEN = "#e0302a";
-const kalam = fontkit.openSync(path.join(FONTS, "Kalam-Regular.ttf")) as unknown as { hasGlyphForCodePoint(c: number): boolean };
+const kalam = fontkit.openSync(KALAM) as unknown as { hasGlyphForCodePoint(c: number): boolean };
 /** Handwriting runs: Kalam where it has the letter, the plain font for the rest (Greek letters like θ). */
 const handRuns = (s: string) => {
   const runs: { font: "H" | "R"; text: string }[] = [];
@@ -416,9 +446,14 @@ function drawSheet(doc: Doc, r: TestReport, s: StudentResult, pages: (SheetPage 
   }
 }
 
-/** One student's report card, with their corrected answer sheet at the end (photo uploads only). */
-export async function studentReportWithSheet(r: TestReport, attemptId: string): Promise<Doc> {
-  return studentReportPdf(r, [attemptId], new Map([[attemptId, await loadSheetPages(attemptId)]]));
+/** PDFs with answer-sheet photos are built a few at a time, so a rush of parents downloading reports can't use up
+ *  the server's memory; the others wait a moment. */
+export const pdfBuilds = new Semaphore(Math.max(1, Number(process.env.PDF_CONCURRENCY ?? 2)));
+
+/** One student's report card, with their corrected answer sheet at the end (photo uploads only). The caller must
+ *  finish with the document (send or end it) inside `use`, so the build slot is held until it is done. */
+export function withStudentReport<T>(r: TestReport, attemptId: string, use: (doc: Doc) => Promise<T>): Promise<T> {
+  return pdfBuilds.run(async () => use(studentReportPdf(r, [attemptId], new Map([[attemptId, await loadSheetPages(attemptId)]]))));
 }
 
 export function studentReportPdf(r: TestReport, attemptIds: string[], sheets?: Map<string, (SheetPage | null)[]>): Doc {

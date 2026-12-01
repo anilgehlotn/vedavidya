@@ -40,23 +40,75 @@ export const modelFor = (orgId: string, task: AiTask) => AI_MODES[aiModeOf(orgId
 const HAS_FALLBACK = new Set(["claude-opus-5-5", "claude-sonnet-5-5"]);
 const MAX_REQUEST_BYTES = 30 * 1024 * 1024; // API request limit is 32 MB
 
-/** A user-facing AI problem. `retryable` says whether trying again later could help (busy/overloaded vs. a bad key). */
+/** A user-facing AI problem. `retryable` says whether trying again later could help (busy/overloaded vs. a bad key);
+ *  `busy` marks Claude's rate limit or overload, which the job queue waits out without using up the sheet's tries. */
 export class AiError extends Error {
-  constructor(message: string, public retryable = false) { super(message); }
+  constructor(message: string, public retryable = false, public busy = false) { super(message); }
 }
 const retryableError = (e: unknown) =>
   e instanceof Anthropic.RateLimitError || e instanceof Anthropic.InternalServerError || e instanceof Anthropic.APIConnectionError ||
   (e instanceof Anthropic.APIError && (e.status === 529 || e.status === 408 || e.status === 409));
 
-const clients = new Map<string, Anthropic>();
-const makeClient = (apiKey: string) =>
-  // The SDK retries 408/409/429/5xx and connection errors with backoff and honours retry-after.
-  new Anthropic({ apiKey, maxRetries: 6, timeout: 15 * 60 * 1000 });
+const clients = new Map<string, { client: Anthropic; gate: Gate }>();
+const makeClient = (apiKey: string, gate: Gate) =>
+  // The SDK retries 408/409/429/5xx and connection errors with backoff and honours retry-after. Every answer
+  // (retries included) also tells the key's gate whether Claude is busy, so it can send fewer requests at once.
+  new Anthropic({ apiKey, maxRetries: 6, timeout: 15 * 60 * 1000,
+    fetch: async (url: any, init?: any) => {
+      const r = await fetch(url, init);
+      if (r.status === 429 || r.status === 529) gate.busy(Number(r.headers.get("retry-after")) || null);
+      else if (r.ok) gate.ok();
+      return r;
+    } });
+
+// ---- Fair use of each API key ----
+// At most `limit` requests run at once on one key (the platform key is shared by every institute on credits, an
+// institute's own key only by that institute), so a burst of 500 sheets queues here instead of tripping Claude's
+// rate limit. When Claude still says it's busy, that key pauses for a short while before sending anything new.
+const PLATFORM_LIMIT = Math.max(1, Number(process.env.AI_CONCURRENCY ?? 20));
+const OWN_KEY_LIMIT = Math.max(1, Number(process.env.AI_CONCURRENCY_OWN_KEY ?? 4));
+const BUSY_PAUSE_MS = Number(process.env.AI_BUSY_PAUSE_MS ?? 20000);
+export class Gate {
+  active = 0; pausedUntil = 0;
+  /** Current limit: learns the key's real rate limit. Every "busy" answer from Claude lowers it (at most once every
+   *  few seconds); a run of successful answers raises it again, up to `max`. */
+  limit: number;
+  private waiting: (() => void)[] = [];
+  private lastCut = 0; private okStreak = 0;
+  constructor(public max: number) { this.limit = max; }
+  async acquire(): Promise<() => void> {
+    for (;;) {
+      const wait = this.pausedUntil - Date.now();
+      if (wait > 0) { await new Promise((r) => setTimeout(r, Math.min(wait, 5000))); continue; }
+      if (this.active < this.limit) break;
+      await new Promise<void>((r) => this.waiting.push(r));
+    }
+    this.active++;
+    let done = false;
+    return () => { if (done) return; done = true; this.active--; this.wake(); };
+  }
+  /** Lets the next waiting request re-check whether it may start (it queues again if not). */
+  private wake() { this.waiting.shift()?.(); }
+  /** Claude answered "busy" (429/529): send fewer requests at once, and hold new ones back briefly. */
+  busy(retryAfterSeconds: number | null) {
+    const now = Date.now();
+    this.okStreak = 0;
+    if (now - this.lastCut > 3000) { this.limit = Math.max(1, Math.floor(this.limit * 0.75)); this.lastCut = now; }
+    this.pause(Math.min(60_000, Math.max(1000, (retryAfterSeconds ?? 2) * 1000)));
+  }
+  /** A request went through: after `limit` of them in a row, allow one more at once. */
+  ok() { if (++this.okStreak >= this.limit && this.limit < this.max) { this.limit++; this.okStreak = 0; this.wake(); } }
+  pause(ms: number) { this.pausedUntil = Math.max(this.pausedUntil, Date.now() + ms); }
+  get queued() { return this.waiting.length; }
+}
+/** For the health page: requests running and waiting on each key (keys are never shown). */
+export const aiGateStats = () => [...clients.entries()].map(([k, v]) => ({ key: k === PLATFORM_KEY ? "platform" : "institute key",
+  running: v.gate.active, waiting: v.gate.queued, limit: v.gate.limit, max: v.gate.max, paused: v.gate.pausedUntil > Date.now() }));
 
 /** The platform's Claude key: used for every institute that hasn't added its own key. */
 export const PLATFORM_KEY = (process.env.PLATFORM_CLAUDE_KEY ?? "").trim();
 
-function clientFor(orgId: string): Anthropic {
+function clientFor(orgId: string): { client: Anthropic; gate: Gate } {
   const org = one<{ is_demo: number; claude_key_enc: string | null }>("SELECT is_demo, claude_key_enc FROM orgs WHERE id = ?", orgId);
   if (!org) throw new AiError("Institute not found.");
   if (org.is_demo) throw new AiError("AI features are switched off in the public demo institute. Create your own institute to use them.");
@@ -64,7 +116,7 @@ function clientFor(orgId: string): Anthropic {
   const key = decrypt(org.claude_key_enc) || PLATFORM_KEY;
   if (!key) throw new AiError("AI isn't available yet: the Veda Vidya team hasn't switched it on. An admin can add the institute's own Claude key in Settings → AI engine.");
   let c = clients.get(key);
-  if (!c) { c = makeClient(key); clients.set(key, c); }
+  if (!c) { const gate = new Gate(key === PLATFORM_KEY ? PLATFORM_LIMIT : OWN_KEY_LIMIT); c = { client: makeClient(key, gate), gate }; clients.set(key, c); }
   return c;
 }
 export const forgetClients = () => clients.clear();
@@ -98,8 +150,9 @@ async function structured<T>(orgId: string, opts: {
   format: ReturnType<typeof zodOutputFormat<any>>;
   effort: "low" | "medium" | "high";
 }): Promise<T> {
-  const client = clientFor(orgId);
+  const { client, gate } = clientFor(orgId);
   const model = modelFor(orgId, opts.task) ?? MODELS.sonnet;
+  const release = await gate.acquire();
   const run = async (withFallback: boolean) => {
     const params: any = {
       model,
@@ -128,8 +181,10 @@ async function structured<T>(orgId: string, opts: {
     // The SDK checks structured output itself; an unreadable answer is worth another try.
     if (e instanceof Anthropic.AnthropicError && !(e instanceof Anthropic.APIError) && /parse/i.test(e.message))
       throw new AiError("Claude's answer couldn't be read. Trying again usually fixes this.", true);
-    throw new AiError(describeError(e), retryableError(e));
-  }
+    const busy = e instanceof Anthropic.RateLimitError || (e instanceof Anthropic.APIError && e.status === 529);
+    if (busy) gate.pause(BUSY_PAUSE_MS); // still busy after all the SDK's retries: give Claude a longer break
+    throw new AiError(describeError(e), retryableError(e), busy);
+  } finally { release(); }
 }
 
 /** Checks a key without spending tokens: confirms the account can use every model the app may call. */

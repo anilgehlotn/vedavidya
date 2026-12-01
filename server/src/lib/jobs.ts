@@ -8,17 +8,24 @@ export class PermanentError extends Error {}
 /** Errors may say whether retrying could help (e.g. AiError for rate limits vs. a rejected key). */
 const isRetryable = (e: unknown) => !(e instanceof PermanentError) && (e as { retryable?: boolean })?.retryable !== false;
 
-export interface JobRow { id: string; org_id: string | null; type: string; payload: string; attempts: number; max_attempts: number; dedupe_key: string | null }
+export interface JobRow { id: string; org_id: string | null; type: string; payload: string; attempts: number; max_attempts: number; dedupe_key: string | null; created_at?: string }
 interface JobType<P> {
   run: (payload: P, job: JobRow) => Promise<unknown>;
   /** Called when the job has failed for good (after its last try or a permanent error). */
   onFail?: (payload: P, message: string, job: JobRow) => void;
   /** Called when a try failed and another one is scheduled. */
-  onRetry?: (payload: P, message: string, job: JobRow, nextTryInSeconds: number) => void;
+  onRetry?: (payload: P, message: string, job: JobRow, nextTryInSeconds: number, busy?: boolean) => void;
   concurrency: number;
 }
 const types = new Map<string, JobType<any>>();
 const active = new Map<string, number>();
+/** Running jobs per type and institute, so institutes take turns (see claim). */
+const activeByOrg = new Map<string, number>();
+const orgKey = (type: string, org: string | null) => `${type}|${org ?? "-"}`;
+/** Claude busy (rate limit / overload): wait this long and try again, without using up one of the job's tries,
+ *  for up to BUSY_GIVE_UP_HOURS after the job was queued. */
+const BUSY_RETRY_SECONDS = 45;
+const BUSY_GIVE_UP_HOURS = Number(process.env.JOB_BUSY_GIVE_UP_HOURS ?? 6);
 
 export function registerJob<P>(type: string, def: JobType<P>) { types.set(type, def); }
 
@@ -50,10 +57,15 @@ export const latestJob = (dedupeKey: string) =>
   one<{ id: string; status: string; attempts: number; max_attempts: number; last_error: string | null; run_at: string }>(
     "SELECT id, status, attempts, max_attempts, last_error, run_at FROM jobs WHERE dedupe_key = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", dedupeKey);
 
+/** The next job of a type. Institutes take turns: the oldest ready job of the institute with the fewest jobs of
+ *  this type running goes first, so one school's 500 sheets never hold up another school's 30. */
 function claim(type: string): JobRow | null {
   const now = new Date().toISOString();
-  const next = one<JobRow>("SELECT * FROM jobs WHERE type = ? AND status = 'queued' AND run_at <= ? ORDER BY run_at, rowid LIMIT 1", type, now);
-  if (!next) return null;
+  const heads = all<JobRow & { r: number }>(`SELECT j.*, j.rowid AS r FROM jobs j
+    JOIN (SELECT MIN(rowid) AS r FROM jobs WHERE type = ? AND status = 'queued' AND run_at <= ? GROUP BY org_id) h ON h.r = j.rowid`, type, now);
+  if (!heads.length) return null;
+  heads.sort((a, b) => (activeByOrg.get(orgKey(type, a.org_id)) ?? 0) - (activeByOrg.get(orgKey(type, b.org_id)) ?? 0) || a.r - b.r);
+  const next = heads[0];
   // Only one claimer wins (the status check makes the update atomic).
   const r = run("UPDATE jobs SET status = 'processing', attempts = attempts + 1, started_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'queued'", next.id);
   return r.changes ? { ...next, attempts: next.attempts + 1 } : null;
@@ -66,7 +78,13 @@ async function execute(def: JobType<any>, job: JobRow) {
     run("UPDATE jobs SET status = 'completed', result = ?, last_error = NULL, finished_at = CURRENT_TIMESTAMP WHERE id = ?", JSON.stringify(result ?? null), job.id);
   } catch (e) {
     const message = (e instanceof Error ? e.message : String(e)).slice(0, 2000);
-    if (isRetryable(e) && job.attempts < job.max_attempts) {
+    const age = job.created_at ? Date.now() - Date.parse(job.created_at.replace(" ", "T") + "Z") : 0;
+    if ((e as { busy?: boolean })?.busy && age < BUSY_GIVE_UP_HOURS * 3600_000) {
+      // Claude is busy, not broken: this try doesn't count.
+      const wait = BUSY_RETRY_SECONDS * BACKOFF_SCALE * (0.75 + Math.random() * 0.5);
+      run("UPDATE jobs SET status = 'queued', attempts = attempts - 1, last_error = ?, run_at = ? WHERE id = ?", message, new Date(Date.now() + wait * 1000).toISOString(), job.id);
+      try { def.onRetry?.(payload, message, job, wait, true); } catch (err) { console.error(`${job.type} onRetry failed`, err); }
+    } else if (isRetryable(e) && job.attempts < job.max_attempts) {
       const wait = backoffSeconds(job.attempts) * BACKOFF_SCALE;
       run("UPDATE jobs SET status = 'queued', last_error = ?, run_at = ? WHERE id = ?", message, new Date(Date.now() + wait * 1000).toISOString(), job.id);
       try { def.onRetry?.(payload, message, job, wait); } catch (err) { console.error(`${job.type} onRetry failed`, err); }
@@ -86,8 +104,15 @@ function tick() {
       while ((active.get(type) ?? 0) < def.concurrency) {
         const job = claim(type);
         if (!job) break;
+        const ok = orgKey(type, job.org_id);
         active.set(type, (active.get(type) ?? 0) + 1);
-        execute(def, job).finally(() => { active.set(type, (active.get(type) ?? 1) - 1); setImmediate(tick); });
+        activeByOrg.set(ok, (activeByOrg.get(ok) ?? 0) + 1);
+        execute(def, job).finally(() => {
+          active.set(type, (active.get(type) ?? 1) - 1);
+          const n = (activeByOrg.get(ok) ?? 1) - 1;
+          if (n > 0) activeByOrg.set(ok, n); else activeByOrg.delete(ok);
+          setImmediate(tick);
+        });
       }
     }
   } finally { ticking = false; }

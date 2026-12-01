@@ -1,8 +1,9 @@
-import { loadTestReport, pdfName, studentReportWithSheet } from "../reports.js";
-import { sendPdf, withSubtopics } from "./reports.js";
+import { loadTestReport, pdfName, withStudentReport } from "../reports.js";
+import { sendPdfFully, withSubtopics } from "./reports.js";
 import { pageTypes, paperForViewer, withD6 } from "./tests.js";
 import { Router } from "express";
-import bcrypt from "bcryptjs";
+import { hashPassword, verifyPassword } from "../lib/passwords.js";
+import { wrap } from "../lib/http.js";
 import { z } from "zod";
 import { one, run, uid, json, all, bumpTokenVersion } from "../db.js";
 import { storage } from "../lib/storage.js";
@@ -10,19 +11,17 @@ import { isSuperAdmin } from "./admin.js";
 import { CHUNK_BYTES, LIMITS, MAX_IMAGE_BYTES } from "../lib/limits.js";
 import { requireAuth, signToken, type AuthUser } from "../auth.js";
 import { rateLimit } from "../ratelimit.js";
-import { createStudent } from "./org.js";
+import { createStudent, newCred } from "./org.js";
 
 export const publicRoutes = Router();
 
 const ALLOW_SIGNUP = process.env.ALLOW_SIGNUP !== "false";
 const loginLimit = rateLimit("login", 10, 5 * 60 * 1000, (r) => `${r.ip}:${String(r.body?.identifier ?? "").toLowerCase()}`);
 // A whole class on one school Wi-Fi shares an IP, so the per-network limit is generous; per-account guessing stays tight.
-const loginIpLimit = rateLimit("login-ip", 600, 15 * 60 * 1000);
+const loginIpLimit = rateLimit("login-ip", Number(process.env.LOGIN_LIMIT_PER_NETWORK ?? 3000), 15 * 60 * 1000);
 // Locks an account after repeated failures no matter which networks they come from.
 const accountLimit = rateLimit("login-account", 20, 15 * 60 * 1000, (r) => String(r.body?.identifier ?? "").trim().toLowerCase());
 const passwordLimit = rateLimit("change-password", 10, 15 * 60 * 1000, (r) => r.user?.id ?? r.ip ?? "?");
-// A fixed hash so a missing account costs the same time as a wrong password (no account discovery by timing).
-const DUMMY_HASH = bcrypt.hashSync("not-a-real-password", 10);
 const signupLimit = rateLimit("signup", 5, 60 * 60 * 1000);
 const contactLimit = rateLimit("contact", 5, 10 * 60 * 1000);
 
@@ -42,36 +41,39 @@ publicRoutes.post("/auth/login", loginIpLimit, accountLimit, loginLimit, async (
     if (!user && /^\+?[\d\s-]{6,20}$/.test(identifier.trim())) {
       // Phone login only when exactly one account uses that number (siblings may share a phone).
       const byPhone = all<Row>(`SELECT ${cols} FROM users WHERE phone = ? LIMIT 2`, identifier.trim());
-      if (byPhone.length > 1) { await bcrypt.compare(password, DUMMY_HASH); return res.status(401).json({ error: "More than one account uses this phone number. Sign in with your username instead." }); }
+      if (byPhone.length > 1) { await verifyPassword(password, null); return res.status(401).json({ error: "More than one account uses this phone number. Sign in with your username instead." }); }
       user = byPhone[0];
     }
-    // Async compare keeps the server responsive while a whole class signs in at once.
-    const valid = await bcrypt.compare(password, user?.password_hash ?? DUMMY_HASH);
+    // Checked on worker threads, so the server stays responsive while a whole school signs in at once. A missing
+    // account costs the same time as a wrong password (no account discovery by timing).
+    const { ok: valid, upgrade } = await verifyPassword(password, user?.password_hash);
     if (!user || !valid) return res.status(401).json({ error: "Wrong email/username or password" });
+    if (upgrade) run("UPDATE users SET password_hash = ? WHERE id = ?", await hashPassword(password), user.id);
     const { password_hash: _, ...safe } = user;
     res.json({ token: signToken(safe), user: safe });
   } catch (e) { next(e); }
 });
 
 // Self-serve signup: creates an institute and its first admin.
-publicRoutes.post("/auth/register", signupLimit, (req, res) => {
+publicRoutes.post("/auth/register", signupLimit, wrap(async (req, res) => {
   if (!ALLOW_SIGNUP) return res.status(403).json({ error: "New institutes are created by invitation. Please book a demo." });
   const body = z.object({
     institute: z.string().min(2).max(120), city: z.string().max(80).optional(),
     name: z.string().min(2).max(80), email: z.string().email().max(200), password: z.string().min(8).max(200),
   }).parse(req.body);
+  const hash = await hashPassword(body.password);
   if (one("SELECT 1 FROM users WHERE lower(email) = ?", body.email.toLowerCase())) return res.status(409).json({ error: "That email is already registered" });
   const orgId = uid("org");
   const userId = uid("usr");
   run("INSERT INTO orgs (id, name, city) VALUES (?, ?, ?)", orgId, body.institute, body.city ?? null);
   run("INSERT INTO users (id, org_id, role, name, email, password_hash) VALUES (?, ?, 'admin', ?, ?, ?)",
-    userId, orgId, body.name, body.email.toLowerCase(), bcrypt.hashSync(body.password, 10));
+    userId, orgId, body.name, body.email.toLowerCase(), hash);
   const user: AuthUser = { id: userId, org_id: orgId, role: "admin", name: body.name, email: body.email.toLowerCase() };
   res.json({ token: signToken(user), user });
-});
+}));
 
 // ---- Joining a batch from an invite link (no login) ----
-const joinLimit = rateLimit("invite-join", 200, 60 * 60 * 1000); // a whole class may join from one school Wi-Fi
+const joinLimit = rateLimit("invite-join", Number(process.env.JOIN_LIMIT_PER_NETWORK ?? 2000), 60 * 60 * 1000); // a whole school may join from one Wi-Fi
 type Invite = { id: string; org_id: string; batch_id: string; expires_at: string; max_uses: number | null; uses: number; revoked: number; institute: string; batch: string; is_demo: number };
 function liveInvite(token: string): { invite?: Invite; problem?: [number, string] } {
   const invite = one<Invite>(`SELECT i.*, o.name AS institute, b.name AS batch, o.is_demo FROM invite_links i JOIN orgs o ON o.id = i.org_id JOIN batches b ON b.id = i.batch_id
@@ -87,7 +89,7 @@ publicRoutes.get("/public/invite/:token", (req, res) => {
   if (!invite) return res.status(problem![0]).json({ error: problem![1] });
   res.json({ institute: invite.institute, batch: invite.batch, expires_at: invite.expires_at });
 });
-publicRoutes.post("/public/invite/:token/join", joinLimit, (req, res) => {
+publicRoutes.post("/public/invite/:token/join", joinLimit, wrap(async (req, res) => {
   const { invite, problem } = liveInvite(req.params.token);
   if (!invite) return res.status(problem![0]).json({ error: problem![1] });
   const b = z.object({
@@ -95,16 +97,16 @@ publicRoutes.post("/public/invite/:token/join", joinLimit, (req, res) => {
     phone: z.string().trim().max(20).optional(), email: z.string().trim().email("Enter a valid email").max(200).optional().or(z.literal("")),
     parent_phone: z.string().trim().max(20).optional(), password: z.string().min(8, "Choose a password of at least 8 characters").max(200),
   }).parse(req.body);
+  const cred = await newCred(b.password); // hashed before the (synchronous) steps below
   // Count the use first (atomically), so two people can't both take the last place.
   const took = run("UPDATE invite_links SET uses = uses + 1 WHERE id = ? AND (max_uses IS NULL OR uses < max_uses)", invite.id);
   if (!took.changes) return res.status(410).json({ error: "This invite link has been used the maximum number of times. Ask your teacher for a new one." });
   let s;
-  try { s = createStudent(invite.org_id, { name: b.name, roll_no: b.roll_no || undefined, phone: b.phone || undefined, email: b.email || "", parent_phone: b.parent_phone || undefined, batch_id: invite.batch_id }); }
+  try { s = createStudent(invite.org_id, { name: b.name, roll_no: b.roll_no || undefined, phone: b.phone || undefined, email: b.email || "", parent_phone: b.parent_phone || undefined, batch_id: invite.batch_id }, cred); }
   catch (e) { run("UPDATE invite_links SET uses = uses - 1 WHERE id = ?", invite.id); return res.status((e as { status?: number }).status ?? 400).json({ error: (e as Error).message }); }
-  run("UPDATE users SET password_hash = ? WHERE id = ?", bcrypt.hashSync(b.password, 10), s.id);
   const user: AuthUser = { id: s.id, org_id: invite.org_id, role: "student", name: s.name, email: b.email ? b.email.toLowerCase() : null };
   res.json({ token: signToken(user), username: s.username, institute: invite.institute, batch: invite.batch });
-});
+}));
 
 publicRoutes.get("/me", requireAuth, (req, res) => {
   const o = one<{ id: string; name: string; city: string | null; is_demo: number; own_key: number }>(
@@ -120,8 +122,8 @@ publicRoutes.post("/auth/change-password", requireAuth, passwordLimit, async (re
     const { current, next: nextPw } = z.object({ current: z.string().max(200), next: z.string().min(8).max(200) }).parse(req.body);
     if (current === nextPw) return res.status(400).json({ error: "Choose a different password" });
     const u = one<{ password_hash: string }>("SELECT password_hash FROM users WHERE id = ?", req.user!.id)!;
-    if (!(await bcrypt.compare(current, u.password_hash))) return res.status(400).json({ error: "Current password is wrong" });
-    run("UPDATE users SET password_hash = ? WHERE id = ?", await bcrypt.hash(nextPw, 10), req.user!.id);
+    if (!(await verifyPassword(current, u.password_hash)).ok) return res.status(400).json({ error: "Current password is wrong" });
+    run("UPDATE users SET password_hash = ? WHERE id = ?", await hashPassword(nextPw), req.user!.id);
     bumpTokenVersion(req.user!.id); // signs out other devices
     res.json({ ok: true, token: signToken(req.user!) });
   } catch (e) { next(e); }
@@ -180,5 +182,5 @@ publicRoutes.get("/public/report/:token/pdf", (req, res, next) => { (async () =>
   const r = loadTestReport(row.test_id, row.org_id);
   const s = r?.results.find((x) => x.attemptId === row.id);
   if (!r || !s) return res.status(404).json({ error: "This report is not available" });
-  sendPdf(res, await studentReportWithSheet(r, row.id), pdfName(r.test.title, s.name));
+  await withStudentReport(r, row.id, (doc) => sendPdfFully(res, doc, pdfName(r.test.title, s.name)));
 })().catch(next); });

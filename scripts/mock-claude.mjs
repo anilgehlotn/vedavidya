@@ -145,6 +145,7 @@ function streamText(res, model, text) {
   res.end();
 }
 
+let inFlight = 0;
 const recent = [];
 const emails = [];
 http.createServer((req, res) => {
@@ -198,6 +199,8 @@ http.createServer((req, res) => {
         }
         if (b.type === "document" && b.source.media_type !== "application/pdf") return reject("bad document type");
       }
+      // Load-test controls: answer after mode.latency ms, and refuse (429) above mode.maxInFlight requests at once.
+      if (mode.maxInFlight && inFlight >= mode.maxInFlight) { stats.throttled = (stats.throttled ?? 0) + 1; return apiError(res, 429, "rate_limit_error", "rate limited", { "retry-after": "2" }); }
       stats.messages++;
       stats.byModel = stats.byModel ?? {};
       stats.byModel[body.model] = (stats.byModel[body.model] ?? 0) + 1;
@@ -220,7 +223,9 @@ http.createServer((req, res) => {
         : /Transcribe this question paper/.test(text) ? importedPaper(content, /ANSWER KEY/.test(text))
         : evaluationFrom(text, content.filter((b) => b.type === "image").length || 1);
       if (mode.garbage > 0) { mode.garbage--; return setTimeout(() => streamText(res, body.model, "this is not json"), 50); }
-      return setTimeout(() => streamText(res, body.model, JSON.stringify(out)), rnd(100, 600));
+      inFlight++; stats.maxInFlight = Math.max(stats.maxInFlight ?? 0, inFlight);
+      const wait = mode.latency ? rnd(mode.latency * 0.7, mode.latency * 1.3) : rnd(100, 600);
+      return setTimeout(() => { inFlight--; streamText(res, body.model, JSON.stringify(out)); }, wait);
     }
     apiError(res, 404, "not_found_error", `no route ${req.method} ${url.pathname}`);
   });

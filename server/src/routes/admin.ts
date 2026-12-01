@@ -3,7 +3,9 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import { all, one, run } from "../db.js";
 import { z } from "zod";
 import { balance, grant, platformMonthlyFree, prices, setPlatformSettings, DEFAULT_PRICES, DEFAULT_MODE_MULTIPLIERS, modeMultipliers, type CreditAction } from "../lib/credits.js";
-import { PLATFORM_KEY } from "../ai/claude.js";
+import { PLATFORM_KEY, aiGateStats } from "../ai/claude.js";
+import fs from "node:fs";
+import { DATA_DIR } from "../db.js";
 import { listBackups, runBackup } from "../lib/backup.js";
 import { jobCounts } from "../lib/jobs.js";
 
@@ -24,6 +26,28 @@ adminRoutes.post("/admin/backup", superAdmin, async (_req, res, next) => {
   try { res.json(await runBackup("manual")); } catch (e) { next(e); }
 });
 adminRoutes.get("/admin/jobs", superAdmin, (_req, res) => res.json({ jobs: jobCounts() }));
+
+// Startup warning: a listed owner email with no account could be claimed by whoever signs up with it first.
+for (const e of SUPER) if (!one("SELECT 1 FROM users WHERE lower(email) = ?", e))
+  console.warn(`SECURITY: SUPER_ADMIN_EMAILS lists ${e}, but no account uses it yet. Sign up with it now (or remove it), so nobody else can.`);
+
+/** Live system status for launch day: queue, AI usage, memory, disk. */
+adminRoutes.get("/admin/status", superAdmin, (_req, res) => {
+  const q = all<{ type: string; status: string; n: number }>(
+    "SELECT type, status, count(*) n FROM jobs WHERE status IN ('queued','processing') OR finished_at >= datetime('now', '-1 day') GROUP BY type, status");
+  const oldest = one<{ created_at: string | null }>("SELECT min(created_at) created_at FROM jobs WHERE status = 'queued'")?.created_at ?? null;
+  const failed = all<{ type: string; last_error: string | null; n: number }>(
+    "SELECT type, last_error, count(*) n FROM jobs WHERE status = 'failed' AND finished_at >= datetime('now', '-1 day') GROUP BY type, last_error ORDER BY n DESC LIMIT 5");
+  const sheets = one<{ waiting: number; marked_today: number; failed_today: number }>(`SELECT
+      (SELECT count(*) FROM attempts WHERE status = 'evaluating') waiting,
+      (SELECT count(*) FROM attempts WHERE evaluated_at >= datetime('now', '-1 day')) marked_today,
+      (SELECT count(*) FROM jobs WHERE type = 'mark_attempt' AND status = 'failed' AND finished_at >= datetime('now', '-1 day')) failed_today`)!;
+  let disk: { free_gb: number; total_gb: number } | null = null;
+  try { const st = fs.statfsSync(DATA_DIR); disk = { free_gb: Math.round((st.bavail * st.bsize) / 1e8) / 10, total_gb: Math.round((st.blocks * st.bsize) / 1e8) / 10 }; } catch { /* not available */ }
+  const m = process.memoryUsage();
+  res.json({ uptime_min: Math.round(process.uptime() / 60), memory_mb: Math.round(m.rss / 1048576), disk, sheets, oldest_queued: oldest,
+    queue: q, failed, ai: aiGateStats(), platform_key: Boolean(PLATFORM_KEY) });
+});
 
 // ---- Credits across institutes ----
 adminRoutes.get("/admin/orgs", superAdmin, (_req, res) => {

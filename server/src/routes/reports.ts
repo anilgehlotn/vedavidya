@@ -3,7 +3,7 @@ import { Router, type Request, type Response, type NextFunction } from "express"
 import { one } from "../db.js";
 import { staff } from "../auth.js";
 import { ensureSubtopics } from "./papers.js";
-import { classReportPdf, loadTestReport, pdfName, studentReportPdf, studentReportWithSheet } from "../reports.js";
+import { classReportPdf, loadTestReport, pdfName, studentReportPdf, withStudentReport } from "../reports.js";
 
 export const reportRoutes = Router();
 const wrap = (fn: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response, next: NextFunction) => { fn(req, res).catch(next); };
@@ -21,6 +21,11 @@ export function sendPdf(res: Response, doc: PDFKit.PDFDocument, filename: string
   doc.pipe(res);
   doc.end();
 }
+/** sendPdf that resolves once the whole file has gone out (or the browser gave up). */
+export const sendPdfFully = (res: Response, doc: PDFKit.PDFDocument, filename: string) => new Promise<void>((resolve) => {
+  res.once("finish", resolve); res.once("close", resolve);
+  sendPdf(res, doc, filename);
+});
 
 /** One student's report card. Staff of the institute any time; the student once results are published. */
 reportRoutes.get("/attempts/:id/report.pdf", wrap(async (req, res) => {
@@ -32,7 +37,7 @@ reportRoutes.get("/attempts/:id/report.pdf", wrap(async (req, res) => {
   const r = loadTestReport(a.test_id, u.org_id)!;
   const s = r.results.find((x) => x.attemptId === a.id);
   if (!s) return res.status(400).json({ error: "This answer sheet hasn't been marked yet" });
-  sendPdf(res, await studentReportWithSheet(r, a.id), pdfName(r.test.title, s.roll ? `Roll_${s.roll}` : null, s.name));
+  await withStudentReport(r, a.id, (doc) => sendPdfFully(res, doc, pdfName(r.test.title, s.roll ? `Roll_${s.roll}` : null, s.name)));
 }));
 
 /** Every marked student's report card in one PDF (one student per section), for printing or sharing. */

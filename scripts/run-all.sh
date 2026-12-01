@@ -31,6 +31,7 @@ cd "$ROOT"
 step "typecheck" npm run -s typecheck
 step "web build" npm -w web run -s build
 step "page grouping (unit)" bash -c "cd server && npx tsx ../scripts/unit-sheetmap.ts"
+step "job queue (unit)" bash -c "cd server && npx tsx ../scripts/unit-jobs.mts"
 MOCK_FAIL_RATE=0.2 node scripts/mock-claude.mjs >"$WORK/mock.log" 2>&1 & MOCK=$!
 sleep 1
 start fresh; step "API suite" env DATA_DIR="$DATA" node scripts/e2e-api.mjs

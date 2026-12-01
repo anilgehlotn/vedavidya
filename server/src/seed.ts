@@ -1,7 +1,7 @@
 // Seeds a demo institute so the app has something to show. Run: npm run seed
 // Demo data only - every score below is synthetic and generated here, not by the AI.
 import "./env.js";
-import bcrypt from "bcryptjs";
+import { hashPassword } from "./lib/passwords.js";
 import { db, one, run, uid } from "./db.js";
 import type { Question, Section, SheetEvaluation } from "./ai/schemas.js";
 import { totalMarks } from "./routes/papers.js";
@@ -41,7 +41,7 @@ if (existing && process.env.DEMO_RESEED === "true") {
 
 let seed = 42;
 const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
-const hash = bcrypt.hashSync("demo1234", 10);
+const hash = await hashPassword("demo1234");
 const ago = (days: number, hour = 10) => { const d = new Date(Date.now() - days * 86400000); d.setUTCHours(hour - 5, 30, 0, 0); return d.toISOString(); };
 const sqlTime = (iso: string) => iso.replace("T", " ").slice(0, 19);
 

@@ -100,12 +100,25 @@ scripts/run-all.sh
 ```
 
 It runs, in order: typecheck and build; `scripts/unit-sheetmap.ts` (grouping scanned pages into students);
+`scripts/unit-jobs.mts` (institutes take turns in the queue, "Claude is busy" doesn't use up a sheet's tries);
 `scripts/e2e-api.mjs` (about 650 checks over every endpoint, including uploads, marking, credits, institute isolation and cleanup);
 `scripts/e2e-institute.mjs` (classes 8–12, 4 teachers, 21 tests, then all 125 students sign in and see only their own results);
 `scripts/e2e-restart.mjs` (marking resumes after the server is killed); and the browser suites in Chromium:
 `e2e-ui-shell.mjs` (menu, flyouts, search, toasts, skeletons, empty/error states, phones), `e2e-ui-phase2.mjs` (credits, Platform page,
 courses, teacher notes), `e2e-ui-phase4.mjs` (every Phase 4 screen, from onboarding to class scan → review pages → marking → report
 card → send reports) and `e2e-ui-phase5.mjs` (the demo, keyboard and focus, labels on every control, tablet layouts).
+
+### Load test (launch day)
+
+`scripts/load-test.mjs` plays a launch day for 500 students (10 classes of 50) against a running server and the mock:
+500 two-page sheets uploaded and marked (the mock answers in `LATENCY` ms and says "busy" above `MAX_IN_FLIGHT` requests
+at once), all 500 students signing in during marking, everyone opening their report and sheet at once (1 in 5 downloading
+the PDF), and all 500 taking an online test together. It prints median / 95th-percentile / slowest times and errors for
+each step, and the server's peak memory (with `SERVER_PID`). `PLATFORM=1` uses the platform key and credits.
+
+```bash
+LATENCY=8000 MAX_IN_FLIGHT=10 node scripts/load-test.mjs
+```
 
 ### Demo institute
 
@@ -167,12 +180,18 @@ Run `npm audit --omit=dev` before each release.
 | `ALLOW_SIGNUP` | `true` | Set `false` to stop strangers creating institutes from the login page |
 | `SEED_DEMO` | `true` (Docker) | Creates the public demo institute on first start |
 | `DEMO_RESEED` | empty | `true` replaces an existing demo institute with the current one on start (set once, then remove) |
-| `EVAL_CONCURRENCY` | `3` | Answer sheets evaluated in parallel |
+| `EVAL_CONCURRENCY` | `16` | Answer sheets marked in parallel. Institutes take turns, so one school's big batch never holds up another's |
+| `AI_CONCURRENCY` | `20` | Most Claude requests at once on the platform key. The app also learns your Anthropic rate limit: each "busy" answer lowers the number for a while. Raise it as your Anthropic tier goes up |
+| `AI_CONCURRENCY_OWN_KEY` | `4` | The same, for each institute's own key |
+| `AI_BUSY_PAUSE_MS` | `20000` | Pause on a key after Claude stays busy through all retries |
+| `JOB_BUSY_GIVE_UP_HOURS` | `6` | While Claude is busy, sheets wait in the queue (without using up their 3 tries) for up to this long |
+| `PDF_CONCURRENCY` | `2` | Report PDFs with answer-sheet photos built at once (keeps memory in check when many parents download together) |
+| `LOGIN_LIMIT_PER_NETWORK` / `JOIN_LIMIT_PER_NETWORK` | `3000` / `2000` | Sign-ins per 15 min and invite-link joins per hour from one internet connection (a whole school can share one) |
 | `PRACTICE_CONCURRENCY` | `2` | Fix-it plans prepared in parallel |
 | `PRACTICE_RETEST_DAYS` | `7` | Days before a student's Fix-it check-up unlocks |
 | `PORT` | `4000` | API port |
 | `DATA_DIR` | `server/data` | Database and uploaded sheets |
-| `SUPER_ADMIN_EMAILS` | empty | Comma-separated emails of platform owners (backups, job status) |
+| `SUPER_ADMIN_EMAILS` | empty | Comma-separated emails of platform owners (Platform page: credits, prices, live system status, backups). Use emails that already have an account: sign-up doesn't verify email, so an unclaimed address could be taken by someone else (the server log warns about this) |
 | `BACKUP_DIR` / `BACKUP_KEEP` | `DATA_DIR/backups` / `14` | Where daily database backups go, and how many are kept |
 | `RENDER_CONCURRENCY` | `1` | Uploads turned into page images in parallel (CPU and memory heavy) |
 | `JOB_BACKOFF_SCALE` | `1` | Multiplies retry waits (tests use a small value) |

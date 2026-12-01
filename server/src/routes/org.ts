@@ -1,6 +1,5 @@
 // Institute structure: centres, batches, people, notices, and the overview dashboard.
 import { Router } from "express";
-import bcrypt from "bcryptjs";
 import crypto from "node:crypto";
 import { z } from "zod";
 import { all, db, one, run, uid, bumpTokenVersion } from "../db.js";
@@ -12,6 +11,8 @@ class ClientError extends Error { constructor(msg: string, public status = 400) 
 const inOrg = (table: "batches" | "centres" | "users", id: string | null | undefined, org: string) =>
   !id || Boolean(one(`SELECT 1 FROM ${table} WHERE id = ? AND org_id = ?`, id, org));
 import { adminOnly, staff } from "../auth.js";
+import { hashPassword } from "../lib/passwords.js";
+import { wrap } from "../lib/http.js";
 
 export const orgRoutes = Router();
 
@@ -252,6 +253,11 @@ const makeUsername = (name: string) => {
 // 8 easy-to-read characters (no 0/O, 1/l/I), cryptographically random.
 const PW_CHARS = "abcdefghjkmnpqrstuvwxyz23456789";
 const makePassword = () => Array.from(crypto.randomBytes(8), (b) => PW_CHARS[b % PW_CHARS.length]).join("");
+/** A new random password and its hash. Hashing runs on worker threads, so make these before any synchronous work. */
+export type Cred = { password: string; hash: string };
+export const newCred = async (password = makePassword()): Promise<Cred> => ({ password, hash: await hashPassword(password) });
+/** n credentials, hashed in parallel. */
+const newCreds = (n: number) => Promise.all(Array.from({ length: n }, () => newCred()));
 
 orgRoutes.get("/students", staff, (req, res) => {
   const batch = req.query.batch_id as string | undefined;
@@ -270,43 +276,45 @@ const StudentBody = z.object({
 const rollTaken = (batchId: string, roll: string | undefined, exceptStudent?: string) =>
   Boolean(roll) && Boolean(one("SELECT 1 FROM enrollments WHERE batch_id = ? AND lower(trim(roll_no)) = lower(?) AND student_id <> ?", batchId, roll!.trim(), exceptStudent ?? ""));
 
-export function createStudent(orgId: string, s: z.infer<typeof StudentBody>) {
+export function createStudent(orgId: string, s: z.infer<typeof StudentBody>, cred: Cred) {
   if (!one("SELECT 1 FROM batches WHERE id = ? AND org_id = ?", s.batch_id, orgId)) throw new ClientError("Pick a batch from your institute");
   if (s.email && one("SELECT 1 FROM users WHERE lower(email) = ?", s.email.toLowerCase())) throw new ClientError(`The email ${s.email} is already used by another account`, 409);
   if (rollTaken(s.batch_id, s.roll_no)) throw new ClientError(`Roll number ${s.roll_no} is already used in this batch`, 409);
   const id = uid("usr");
   const username = makeUsername(s.name);
-  const password = makePassword();
+  const password = cred.password;
   run("INSERT INTO users (id, org_id, role, name, email, phone, username, password_hash) VALUES (?,?, 'student', ?,?,?,?,?)",
-    id, orgId, s.name, s.email ? s.email.toLowerCase() : null, s.phone || null, username, bcrypt.hashSync(password, 10));
+    id, orgId, s.name, s.email ? s.email.toLowerCase() : null, s.phone || null, username, cred.hash);
   run("INSERT INTO enrollments (student_id, batch_id, roll_no, parent_name, parent_phone, parent_email) VALUES (?,?,?,?,?,?)",
     id, s.batch_id, s.roll_no || null, s.parent_name || null, s.parent_phone || null, s.parent_email || null);
   return { id, name: s.name, username, password };
 }
 
-orgRoutes.post("/students", staff, (req, res) => {
-  res.json(createStudent(req.user!.org_id, StudentBody.parse(req.body)));
-});
+orgRoutes.post("/students", staff, wrap(async (req, res) => {
+  const body = StudentBody.parse(req.body);
+  res.json(createStudent(req.user!.org_id, body, await newCred()));
+}));
 
 // Bulk onboarding from pasted CSV rows: name,roll_no,phone,email,parent_phone
-orgRoutes.post("/students/bulk", staff, (req, res) => {
+orgRoutes.post("/students/bulk", staff, wrap(async (req, res) => {
   const { batch_id, csv } = z.object({ batch_id: z.string(), csv: z.string().max(200_000) }).parse(req.body);
   if (!one("SELECT 1 FROM batches WHERE id = ? AND org_id = ?", batch_id, req.user!.org_id)) return res.status(400).json({ error: "Pick a batch from your institute" });
   const rows = csv.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (rows.length > 1000) return res.status(400).json({ error: "Add at most 1,000 students at a time" });
   const created: ReturnType<typeof createStudent>[] = [];
   const skipped: { line: number; reason: string }[] = [];
+  const creds = await newCreds(rows.length);
   rows.forEach((line, i) => {
     const [name, roll_no, phone, email, parent_phone] = line.split(/[,\t]/).map((c) => c?.trim().replace(/^"|"$/g, ""));
     if (!name || /^name$/i.test(name)) return;
     try {
-      created.push(createStudent(req.user!.org_id, StudentBody.parse({ name, roll_no, phone, email: email && email.includes("@") ? email : "", parent_phone, batch_id })));
+      created.push(createStudent(req.user!.org_id, StudentBody.parse({ name, roll_no, phone, email: email && email.includes("@") ? email : "", parent_phone, batch_id }), creds[i]));
     } catch (e) {
       skipped.push({ line: i + 1, reason: e instanceof ClientError ? e.message : e instanceof z.ZodError ? "invalid details" : "could not be added" });
     }
   });
   res.json({ created, skipped });
-});
+}));
 
 // Bulk onboarding from a spreadsheet the browser has read into rows. With dry_run nothing is created:
 // every row comes back with its problems, so the teacher can fix the file first.
@@ -314,7 +322,7 @@ const ImportRow = z.object({
   name: z.string().max(200).optional(), roll_no: z.string().max(40).optional(), phone: z.string().max(40).optional(), email: z.string().max(200).optional(),
   parent_name: z.string().max(200).optional(), parent_phone: z.string().max(40).optional(), parent_email: z.string().max(200).optional(),
 });
-orgRoutes.post("/students/import", staff, (req, res) => {
+orgRoutes.post("/students/import", staff, wrap(async (req, res) => {
   const org = req.user!.org_id;
   const b = z.object({ batch_id: z.string().max(60), rows: z.array(ImportRow).max(1000, "Add at most 1,000 students at a time"), dry_run: z.boolean().optional() }).parse(req.body);
   if (!one("SELECT 1 FROM batches WHERE id = ? AND org_id = ?", b.batch_id, org)) return res.status(400).json({ error: "Pick a batch from your institute" });
@@ -341,13 +349,14 @@ orgRoutes.post("/students/import", staff, (req, res) => {
   if (b.dry_run) return res.json({ rows: checked.map((c, i) => ({ line: i + 1, errors: c.errors })), valid: checked.filter((c) => !c.errors.length).length });
   const created: ReturnType<typeof createStudent>[] = [];
   const skipped: { line: number; reason: string }[] = [];
+  const creds = await newCreds(checked.length);
   checked.forEach((c, i) => {
     if (c.errors.length) return void skipped.push({ line: i + 1, reason: c.errors.join("; ") });
-    try { created.push(createStudent(org, StudentBody.parse({ ...c.row, email: c.row.email || "", batch_id: b.batch_id }))); }
+    try { created.push(createStudent(org, StudentBody.parse({ ...c.row, email: c.row.email || "", batch_id: b.batch_id }), creds[i])); }
     catch (e) { skipped.push({ line: i + 1, reason: e instanceof ClientError ? e.message : "could not be added" }); }
   });
   res.json({ created, skipped });
-});
+}));
 
 // ---- Invite links: students join a batch themselves ----
 orgRoutes.get("/invites", staff, (req, res) => {
@@ -383,29 +392,30 @@ orgRoutes.put("/students/:id", staff, (req, res) => {
   res.json({ ok: true });
 });
 
-orgRoutes.post("/students/:id/reset-password", staff, (req, res) => {
+orgRoutes.post("/students/:id/reset-password", staff, wrap(async (req, res) => {
   const u = one<{ username: string }>("SELECT username FROM users WHERE id = ? AND org_id = ? AND role = 'student'", req.params.id, req.user!.org_id);
   if (!u) return res.status(404).json({ error: "Not found" });
-  const password = makePassword();
-  run("UPDATE users SET password_hash = ? WHERE id = ?", bcrypt.hashSync(password, 10), req.params.id);
+  const { password, hash } = await newCred();
+  run("UPDATE users SET password_hash = ? WHERE id = ?", hash, req.params.id);
   bumpTokenVersion(req.params.id);
   res.json({ username: u.username, password });
-});
+}));
 
 // Hand out logins for a whole batch: sets a fresh password for every student in it.
-orgRoutes.post("/students/reset-logins", adminOnly, (req, res) => {
+orgRoutes.post("/students/reset-logins", adminOnly, wrap(async (req, res) => {
   const { batch_id } = z.object({ batch_id: z.string() }).parse(req.body);
   if (!one("SELECT 1 FROM batches WHERE id = ? AND org_id = ?", batch_id, req.user!.org_id)) return res.status(404).json({ error: "Batch not found" });
   const students = all<{ id: string; name: string; username: string; roll_no: string | null }>(`SELECT u.id, u.name, u.username, e.roll_no FROM users u
     JOIN enrollments e ON e.student_id = u.id WHERE e.batch_id = ? AND u.role = 'student' ORDER BY CAST(e.roll_no AS INTEGER), u.name`, batch_id);
-  const out = students.map((st) => {
-    const password = makePassword();
-    run("UPDATE users SET password_hash = ? WHERE id = ?", bcrypt.hashSync(password, 10), st.id);
+  const creds = await newCreds(students.length);
+  const out = students.map((st, i) => {
+    const { password, hash } = creds[i];
+    run("UPDATE users SET password_hash = ? WHERE id = ?", hash, st.id);
     bumpTokenVersion(st.id);
     return { name: st.name, roll_no: st.roll_no, username: st.username, password };
   });
   res.json({ created: out });
-});
+}));
 
 orgRoutes.delete("/students/:id", adminOnly, async (req, res, next) => {
   try {
@@ -423,23 +433,23 @@ orgRoutes.delete("/students/:id", adminOnly, async (req, res, next) => {
 orgRoutes.get("/teachers", staff, (req, res) => {
   res.json(all(`SELECT id, name, email, phone, subject, role FROM users WHERE org_id = ? AND role IN ('admin','teacher') ORDER BY role, name`, req.user!.org_id));
 });
-orgRoutes.post("/teachers", adminOnly, (req, res) => {
+orgRoutes.post("/teachers", adminOnly, wrap(async (req, res) => {
   const b = z.object({ name: z.string().trim().min(1).max(100), email: z.string().email().max(200), phone: z.string().max(20).optional(), subject: z.string().max(80).optional(), role: z.enum(["teacher", "admin"]).default("teacher") }).parse(req.body);
+  const { password, hash } = await newCred();
   if (one("SELECT 1 FROM users WHERE lower(email) = ?", b.email.toLowerCase())) return res.status(409).json({ error: "Email already in use" });
-  const password = makePassword();
   const id = uid("usr");
   run("INSERT INTO users (id, org_id, role, name, email, phone, subject, password_hash) VALUES (?,?,?,?,?,?,?,?)",
-    id, req.user!.org_id, b.role, b.name, b.email.toLowerCase(), b.phone || null, b.subject || null, bcrypt.hashSync(password, 10));
+    id, req.user!.org_id, b.role, b.name, b.email.toLowerCase(), b.phone || null, b.subject || null, hash);
   res.json({ id, email: b.email.toLowerCase(), password });
-});
-orgRoutes.post("/teachers/:id/reset-password", adminOnly, (req, res) => {
+}));
+orgRoutes.post("/teachers/:id/reset-password", adminOnly, wrap(async (req, res) => {
   const u = one<{ email: string }>("SELECT email FROM users WHERE id = ? AND org_id = ? AND role IN ('teacher','admin')", req.params.id, req.user!.org_id);
   if (!u) return res.status(404).json({ error: "Not found" });
-  const password = makePassword();
-  run("UPDATE users SET password_hash = ? WHERE id = ?", bcrypt.hashSync(password, 10), req.params.id);
+  const { password, hash } = await newCred();
+  run("UPDATE users SET password_hash = ? WHERE id = ?", hash, req.params.id);
   bumpTokenVersion(req.params.id);
   res.json({ email: u.email, password });
-});
+}));
 orgRoutes.delete("/teachers/:id", adminOnly, (req, res) => {
   if (req.params.id === req.user!.id) return res.status(400).json({ error: "You can't remove yourself" });
   if (!one("SELECT 1 FROM users WHERE id = ? AND org_id = ? AND role IN ('teacher','admin')", req.params.id, req.user!.org_id)) return res.status(404).json({ error: "Not found" });
