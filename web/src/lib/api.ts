@@ -8,7 +8,18 @@ export const setToken = (t: string | null) => {
   try { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY); } catch { /* storage unavailable */ }
 };
 
-export class ApiError extends Error { constructor(message: string, public status: number) { super(message); } }
+/** An error from the API. `errorId` ("E-7F3K2Q") is set for server errors: users can quote it, and it finds the
+ *  full detail on the Platform page. `requestId` identifies the request in the server logs. */
+export class ApiError extends Error {
+  constructor(message: string, public status: number, public code?: string, public errorId?: string, public requestId?: string) { super(message); }
+}
+
+/** A message for when there is no proper answer from the server. */
+const noAnswer = (status: number) =>
+  status === 502 || status === 503 || status === 504 ? `The server isn't answering right now (it may be restarting). Please try again in a minute. (${status})`
+  : status === 413 ? "That's too large to send. Try a smaller file."
+  : status === 429 ? "Too many requests. Please wait a minute and try again."
+  : `Something went wrong (${status}). Please try again.`;
 
 export const DEMO = Boolean(import.meta.env.VITE_DEMO);
 
@@ -21,15 +32,20 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(`/api${path}`, {
-    method: opts.method ?? (opts.body !== undefined || opts.form ? "POST" : "GET"),
-    headers,
-    body: opts.form ?? (opts.body !== undefined ? JSON.stringify(opts.body) : undefined),
-  });
-  const data = res.headers.get("content-type")?.includes("json") ? await res.json() : null;
+  let res: Response;
+  try {
+    res = await fetch(`/api${path}`, {
+      method: opts.method ?? (opts.body !== undefined || opts.form ? "POST" : "GET"),
+      headers,
+      body: opts.form ?? (opts.body !== undefined ? JSON.stringify(opts.body) : undefined),
+    });
+  } catch {
+    throw new ApiError(navigator.onLine === false ? "You're offline. Check your internet connection and try again." : "Couldn't reach the server. Check your internet connection and try again.", 0, "NETWORK");
+  }
+  const data = res.headers.get("content-type")?.includes("json") ? await res.json().catch(() => null) : null;
   if (!res.ok) {
     if (res.status === 401 && token) { setToken(null); if (!location.pathname.startsWith("/login")) location.href = "/login"; }
-    throw new ApiError(data?.error ?? `Request failed (${res.status})`, res.status);
+    throw new ApiError(data?.error ?? noAnswer(res.status), res.status, data?.code, data?.error_id, data?.request_id ?? res.headers.get("x-request-id") ?? undefined);
   }
   return data as T;
 }

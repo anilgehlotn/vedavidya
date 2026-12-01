@@ -100,13 +100,37 @@ scripts/run-all.sh
 ```
 
 It runs, in order: typecheck and build; `scripts/unit-sheetmap.ts` (grouping scanned pages into students);
-`scripts/unit-jobs.mts` (institutes take turns in the queue, "Claude is busy" doesn't use up a sheet's tries);
+`scripts/unit-jobs.mts` (institutes take turns in the queue and one never takes every slot, "Claude is busy" doesn't use up a
+sheet's tries, slow tries are stopped and their Claude requests cancelled, failures are recorded with stage, code and error ID);
 `scripts/e2e-api.mjs` (about 650 checks over every endpoint, including uploads, marking, credits, institute isolation and cleanup);
 `scripts/e2e-institute.mjs` (classes 8–12, 4 teachers, 21 tests, then all 125 students sign in and see only their own results);
-`scripts/e2e-restart.mjs` (marking resumes after the server is killed); and the browser suites in Chromium:
+`scripts/e2e-schools.mjs` (four schools marking at the same time: turn-taking, no data or errors seen across schools, credits,
+a school whose key is revoked, no credits, a missing page, unreadable AI answers, a server bug and a browser crash, each with
+the right code, stage, message and error ID); `scripts/e2e-restart.mjs` (marking resumes after the server is killed); and the
+browser suites in Chromium (`e2e-ui-errors.mjs` covers the crash screen, the error log and offline / 502 / 500 messages):
 `e2e-ui-shell.mjs` (menu, flyouts, search, toasts, skeletons, empty/error states, phones), `e2e-ui-phase2.mjs` (credits, Platform page,
 courses, teacher notes), `e2e-ui-phase4.mjs` (every Phase 4 screen, from onboarding to class scan → review pages → marking → report
 card → send reports) and `e2e-ui-phase5.mjs` (the demo, keyboard and focus, labels on every control, tablet layouts).
+
+### When something breaks
+
+Every problem leaves a trail you can follow from what the user saw:
+
+- **Error IDs.** Every server error (500) and every sheet or job that fails for good gets an ID like `E-7F3K2Q`, shown to
+  the user ("… · ref E-7F3K2Q"). Paste it into **Platform → Recent errors** to see what happened, where, for which
+  institute and user, what the code means, and the stack trace. Browser crashes show the same kind of reference on a calm
+  "Something went wrong on this page" screen (the menu keeps working) and are recorded too. Errors are kept 30 days.
+- **Codes.** Each error has a stable code (`AI_KEY_REJECTED`, `AI_BUSY`, `AI_BAD_OUTPUT`, `PAGE_MISSING`, `JOB_TIMEOUT`,
+  `NO_CREDITS`, `INTERNAL`…), listed with what to do in `server/src/lib/errors.ts`; the Platform page counts them per day.
+- **Stages.** Marking a sheet goes through named stages (checking the paper → reading the pages → marking with AI →
+  second check → working out the score → saving). A failure says the stage ("failed while reading the pages"), and the
+  Platform page shows what each running job is doing right now.
+- **Logs.** In production the server writes one JSON line per event (`http.error`, `http.slow`, `job.retry`, `job.busy`,
+  `job.error`…) with the error ID, request ID, institute and job. Search Render's log viewer for an error ID or request
+  ID. Every response carries an `X-Request-Id` header. `LOG_REQUESTS=1` logs every request; slow ones (over
+  `SLOW_REQUEST_MS`, default 3000) are always logged.
+- **Time limits.** A marking try that runs over `MARK_TIMEOUT_MS` (default 20 min) is stopped, its Claude request is
+  cancelled, and it is retried; other jobs use `JOB_TIMEOUT_MS` (default 20 min).
 
 ### Load test (launch day)
 

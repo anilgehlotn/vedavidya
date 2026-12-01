@@ -15,7 +15,7 @@ sharp.cache(false);
 sharp.concurrency(1);
 
 /** A problem with the file itself, shown to the user as is. Never retried. */
-export class FileProblem extends PermanentError {}
+export class FileProblem extends PermanentError { constructor(message: string) { super(message, "FILE_PROBLEM"); } }
 
 const exec = (cmd: string, args: string[], timeout: number) =>
   new Promise<{ stdout: string; stderr: string; code: number }>((resolve) =>

@@ -5,7 +5,9 @@ import sharp from "sharp";
 import path from "node:path";
 import fs from "node:fs";
 import { ZodError } from "zod";
-import { requireAuth, demoReadOnly } from "./auth.js";
+import { requireAuth, demoReadOnly, optionalAuth } from "./auth.js";
+import { rateLimit } from "./ratelimit.js";
+import { z as zod } from "zod";
 import { publicRoutes } from "./routes/public.js";
 import { orgRoutes, ClientError } from "./routes/org.js";
 import { paperRoutes, recoverPaperJobs } from "./routes/papers.js";
@@ -22,6 +24,8 @@ import { one } from "./db.js";
 import { scheduleBackups } from "./lib/backup.js";
 import { FileProblem } from "./lib/files.js";
 import { CreditError } from "./lib/credits.js";
+import { log, newRequestId, pruneErrors, recordError } from "./lib/log.js";
+import { AppError } from "./lib/errors.js";
 
 const PROD = process.env.NODE_ENV === "production";
 // Image work (photos, PDF pages): keep libvips' memory small and one thread per image, so many at once fit in RAM.
@@ -29,6 +33,22 @@ sharp.cache({ memory: 24, files: 0, items: 40 });
 sharp.concurrency(1);
 const app = express();
 app.disable("x-powered-by");
+// Every request gets an ID (or keeps a sane one from the proxy): sent back as X-Request-Id and in every error, so one
+// failing request can be found in the logs. Slow (>3 s) and failed (5xx) requests are logged.
+const SLOW_MS = Number(process.env.SLOW_REQUEST_MS ?? 3000);
+app.use((req, res, next) => {
+  const incoming = String(req.headers["x-request-id"] ?? "");
+  req.requestId = /^[\w-]{8,64}$/.test(incoming) ? incoming : newRequestId();
+  res.setHeader("X-Request-Id", req.requestId);
+  const start = process.hrtime.bigint();
+  res.on("finish", () => {
+    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    if (res.statusCode >= 500 || ms > SLOW_MS || process.env.LOG_REQUESTS === "1")
+      log[res.statusCode >= 500 ? "error" : ms > SLOW_MS ? "warn" : "info"](ms > SLOW_MS && res.statusCode < 500 ? "http.slow" : "http.request", {
+        request_id: req.requestId, method: req.method, path: req.originalUrl.split("?")[0], status: res.statusCode, ms: Math.round(ms), user: req.user?.id, org: req.user?.org_id });
+  });
+  next();
+});
 app.set("trust proxy", 1); // behind Render's proxy: use the real client IP for rate limits
 
 // The site and API share one origin in production, so cross-origin access is only needed in development.
@@ -54,20 +74,43 @@ app.use(express.json({ limit: "2mb" }));
 app.get("/api/health", (_req, res) => {
   try { one("SELECT 1"); res.json({ ok: true }); } catch { res.status(503).json({ ok: false }); }
 });
+// Crash reports from the browser (the app's error screen and unhandled errors), so a problem on a teacher's phone can
+// be found on the Platform page. Rate-limited; sizes capped; never fails.
+app.post("/api/client-errors", rateLimit("client-errors", 30, 10 * 60_000), optionalAuth, (req, res) => {
+  const b = zod.object({ message: zod.string().max(1000), stack: zod.string().max(6000).optional(), url: zod.string().max(500).optional(),
+    component: zod.string().max(3000).optional(), kind: zod.string().max(40).optional() }).safeParse(req.body);
+  if (!b.success) return res.status(400).json({ error: "Invalid report" });
+  const id = recordError({ source: "client", code: "CLIENT_ERROR", message: b.data.message, route: b.data.url ?? null, requestId: req.requestId,
+    userId: req.user?.id, orgId: req.user?.org_id, ref: [b.data.kind, String(req.headers["user-agent"] ?? "").slice(0, 160)].filter(Boolean).join(" · "),
+    detail: [b.data.stack, b.data.component ? `Component stack:${b.data.component}` : null].filter(Boolean).join("\n") });
+  res.json({ error_id: id });
+});
+// Test-only: a route that fails on purpose, to check the error path end to end (never enabled in production).
+if (process.env.ENABLE_TEST_ROUTES === "1") {
+  app.get("/api/__test/fail", optionalAuth, () => { throw new Error("Deliberate test failure"); });
+  app.get("/api/__test/fail-async", optionalAuth, (_req, _res, next) => { Promise.reject(new Error("Deliberate async test failure")).catch(next); });
+}
 app.use("/api", publicRoutes);
 app.use("/api", requireAuth, demoReadOnly, orgRoutes, paperRoutes, testRoutes, practiceRoutes, reportRoutes, sendReportRoutes, analyticsRoutes, settingsRoutes, uploadRoutes, adminRoutes);
 app.use("/api", (_req, res) => res.status(404).json({ error: "Not found" }));
 
-const onError: ErrorRequestHandler = (err, _req, res, _next) => {
+const onError: ErrorRequestHandler = (err, req, res, _next) => {
+  if (res.headersSent) { recordError({ source: "http", message: `Error after the response started: ${err?.message ?? err}`, error: err, route: `${req.method} ${req.originalUrl.split("?")[0]}`, requestId: req.requestId, userId: req.user?.id, orgId: req.user?.org_id }); return res.end(); }
   if (err instanceof ZodError) return res.status(400).json({ error: err.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ") });
   if (err instanceof ClientError) return res.status(err.status).json({ error: err.message });
   if (err instanceof FileProblem) return res.status(400).json({ error: err.message });
   if (err instanceof CreditError) return res.status(402).json({ error: err.message, code: "no_credits" });
+  if (err instanceof AppError && err.status < 500) return res.status(err.status).json({ error: err.message, code: err.code, ...(err.hint ? { hint: err.hint } : {}) });
   if (err?.type === "entity.too.large") return res.status(413).json({ error: "This piece of the upload is too large. Refresh the page and try again." });
   if (err?.type === "entity.parse.failed") return res.status(400).json({ error: "Invalid JSON" });
   if (err?.code === "ERR_SQLITE_ERROR" && /UNIQUE/.test(String(err.message))) return res.status(409).json({ error: "That already exists" });
-  console.error(err);
-  res.status(500).json({ error: PROD ? "Something went wrong on our side. Please try again." : String(err?.message ?? err) });
+  // Anything else is a bug or an outage: keep it (with the stack) under an error ID the user can quote. Errors the app
+  // understands (AppError, e.g. Claude busy or down during a request) keep their own message, written for users.
+  const code = err instanceof AppError ? err.code : typeof err?.code === "string" ? err.code : "INTERNAL";
+  const errorId = recordError({ source: "http", code, message: String(err?.message ?? err), error: err, route: `${req.method} ${req.originalUrl.split("?")[0]}`,
+    requestId: req.requestId, userId: req.user?.id, orgId: req.user?.org_id });
+  const shown = err instanceof AppError ? err.message : PROD ? "Something went wrong on our side. Please try again." : String(err?.message ?? err);
+  res.status(err instanceof AppError ? err.status : 500).json({ error: `${shown} (ref ${errorId})`, error_id: errorId, request_id: req.requestId, code });
 };
 app.use(onError);
 
@@ -86,8 +129,12 @@ scheduleBackups();
 cleanStaleUploads();
 setInterval(cleanStaleUploads, 3600_000).unref();
 
-// Last-resort safety net: an unexpected async error is logged instead of taking the whole server down.
-process.on("unhandledRejection", (err) => console.error("Unhandled rejection:", err));
+// Last-resort safety nets: an unexpected async error is recorded instead of taking the whole server down. A synchronous
+// crash outside any request is recorded too; the process then exits so Render restarts it in a clean state.
+process.on("unhandledRejection", (err) => { recordError({ source: "process", code: "UNHANDLED_REJECTION", message: String((err as Error)?.message ?? err), error: err }); });
+process.on("uncaughtException", (err) => { recordError({ source: "process", code: "UNCAUGHT_EXCEPTION", message: err.message, error: err }); setTimeout(() => process.exit(1), 200).unref(); });
+pruneErrors();
+setInterval(pruneErrors, 6 * 3600_000).unref();
 
 const port = Number(process.env.PORT ?? 4000);
 const server = app.listen(port, () => console.log(`Veda Vidya API on http://localhost:${port}`));

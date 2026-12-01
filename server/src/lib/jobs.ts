@@ -1,22 +1,52 @@
 // Durable background jobs, stored in SQLite: queued → processing → completed | failed.
 // Each job gets up to 3 tries with exponential backoff; errors are stored. Jobs left "processing" by a
 // restart go back to the queue. Work that parses files or calls the AI always runs here, never in a request.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { all, json, one, run, uid } from "../db.js";
+import { AppError } from "./errors.js";
+import { log, recordError } from "./log.js";
 
 /** An error that retrying won't fix (bad file, missing key, no credits...). The job fails at once. */
-export class PermanentError extends Error {}
+export class PermanentError extends AppError {
+  constructor(message: string, code = "PERMANENT", opts: { status?: number; hint?: string; cause?: unknown } = {}) { super(code, message, { ...opts, retryable: false }); }
+}
 /** Errors may say whether retrying could help (e.g. AiError for rate limits vs. a rejected key). */
 const isRetryable = (e: unknown) => !(e instanceof PermanentError) && (e as { retryable?: boolean })?.retryable !== false;
 
 export interface JobRow { id: string; org_id: string | null; type: string; payload: string; attempts: number; max_attempts: number; dedupe_key: string | null; created_at?: string }
+/** How a try ended badly: error code, the stage it was in, and (for a final failure) the error ID users see. */
+export interface FailureInfo { code: string; stage: string | null; errorId: string | null; busy: boolean; message: string }
 interface JobType<P> {
   run: (payload: P, job: JobRow) => Promise<unknown>;
   /** Called when the job has failed for good (after its last try or a permanent error). */
-  onFail?: (payload: P, message: string, job: JobRow) => void;
+  onFail?: (payload: P, message: string, job: JobRow, info: FailureInfo) => void;
   /** Called when a try failed and another one is scheduled. */
-  onRetry?: (payload: P, message: string, job: JobRow, nextTryInSeconds: number, busy?: boolean) => void;
+  onRetry?: (payload: P, message: string, job: JobRow, nextTryInSeconds: number, busy: boolean, info: FailureInfo) => void;
   concurrency: number;
+  /** A try that runs longer than this is stopped (its AI requests are cancelled) and retried. Default JOB_TIMEOUT_MS. */
+  timeoutMs?: number;
+  /** For error records: what the job is about, e.g. "attempt att_123". */
+  describe?: (payload: P) => string;
 }
+
+// ---- The running job's context: its stop signal and current stage, readable from any code it calls ----
+interface JobContext { job: JobRow; signal: AbortSignal; stage: string | null }
+const jobStore = new AsyncLocalStorage<JobContext>();
+export const jobContext = () => jobStore.getStore();
+/** Marks the stage the running job has reached (saved on the job, shown in failures and on the Platform page). */
+export function stage(name: string) {
+  const c = jobStore.getStore();
+  if (!c) return;
+  c.stage = name;
+  try { run("UPDATE jobs SET stage = ? WHERE id = ?", name, c.job.id); } catch { /* best effort */ }
+}
+/** Throws if the running job has been stopped (time limit), so long work can stop at a safe point. */
+export function checkStopped() {
+  const c = jobStore.getStore();
+  if (c?.signal.aborted) throw c.signal.reason instanceof Error ? c.signal.reason : new AppError("JOB_TIMEOUT", "Stopped: the time limit was reached.", { retryable: true });
+}
+const DEFAULT_TIMEOUT_MS = Number(process.env.JOB_TIMEOUT_MS ?? 20 * 60_000);
+const codeOfError = (e: unknown) => (e instanceof AppError ? e.code : typeof (e as { code?: unknown })?.code === "string" ? String((e as { code: string }).code) : "INTERNAL");
 const types = new Map<string, JobType<any>>();
 const active = new Map<string, number>();
 /** Running jobs per type and institute, so institutes take turns (see claim). */
@@ -64,8 +94,14 @@ function claim(type: string): JobRow | null {
   const heads = all<JobRow & { r: number }>(`SELECT j.*, j.rowid AS r FROM jobs j
     JOIN (SELECT MIN(rowid) AS r FROM jobs WHERE type = ? AND status = 'queued' AND run_at <= ? GROUP BY org_id) h ON h.r = j.rowid`, type, now);
   if (!heads.length) return null;
-  heads.sort((a, b) => (activeByOrg.get(orgKey(type, a.org_id)) ?? 0) - (activeByOrg.get(orgKey(type, b.org_id)) ?? 0) || a.r - b.r);
-  const next = heads[0];
+  // One institute never takes every slot: a few are kept free so a school that starts marking later begins at once
+  // (instead of waiting for a whole round of the first school's sheets, which can take a minute).
+  const concurrency = types.get(type)?.concurrency ?? 1;
+  const perOrgCap = concurrency >= 4 ? concurrency - Math.max(1, Math.round(concurrency * 0.125)) : concurrency;
+  const open = heads.filter((h) => !h.org_id || (activeByOrg.get(orgKey(type, h.org_id)) ?? 0) < perOrgCap);
+  if (!open.length) return null;
+  open.sort((a, b) => (activeByOrg.get(orgKey(type, a.org_id)) ?? 0) - (activeByOrg.get(orgKey(type, b.org_id)) ?? 0) || a.r - b.r);
+  const next = open[0];
   // Only one claimer wins (the status check makes the update atomic).
   const r = run("UPDATE jobs SET status = 'processing', attempts = attempts + 1, started_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'queued'", next.id);
   return r.changes ? { ...next, attempts: next.attempts + 1 } : null;
@@ -73,26 +109,49 @@ function claim(type: string): JobRow | null {
 
 async function execute(def: JobType<any>, job: JobRow) {
   const payload = json<any>(job.payload, {});
+  const started = Date.now();
+  const controller = new AbortController();
+  const limit = def.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const ctx: JobContext = { job, signal: controller.signal, stage: null };
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const took = limit >= 60_000 ? `${Math.round(limit / 60_000)} min` : limit >= 1000 ? `${Math.round(limit / 1000)} s` : `${limit} ms`;
+      const err = new AppError("JOB_TIMEOUT", `Stopped after ${took}${ctx.stage ? ` while ${ctx.stage}` : ""}: it took too long`, { retryable: true });
+      controller.abort(err); reject(err);
+    }, limit);
+    timer.unref?.();
+  });
   try {
-    const result = await def.run(payload, job);
+    const result = await Promise.race([jobStore.run(ctx, () => def.run(payload, job)), timedOut]);
     run("UPDATE jobs SET status = 'completed', result = ?, last_error = NULL, finished_at = CURRENT_TIMESTAMP WHERE id = ?", JSON.stringify(result ?? null), job.id);
+    log.info("job.done", { job: job.id, type: job.type, org: job.org_id, try: job.attempts, ms: Date.now() - started });
   } catch (e) {
     const message = (e instanceof Error ? e.message : String(e)).slice(0, 2000);
+    const code = codeOfError(e), busy = Boolean((e as { busy?: boolean })?.busy);
+    const about = [def.describe?.(payload), ctx.stage ? `stage: ${ctx.stage}` : null].filter(Boolean).join(" · ");
+    const info: FailureInfo = { code, stage: ctx.stage, errorId: null, busy, message };
     const age = job.created_at ? Date.now() - Date.parse(job.created_at.replace(" ", "T") + "Z") : 0;
-    if ((e as { busy?: boolean })?.busy && age < BUSY_GIVE_UP_HOURS * 3600_000) {
+    if (busy && age < BUSY_GIVE_UP_HOURS * 3600_000) {
       // Claude is busy, not broken: this try doesn't count.
       const wait = BUSY_RETRY_SECONDS * BACKOFF_SCALE * (0.75 + Math.random() * 0.5);
       run("UPDATE jobs SET status = 'queued', attempts = attempts - 1, last_error = ?, run_at = ? WHERE id = ?", message, new Date(Date.now() + wait * 1000).toISOString(), job.id);
-      try { def.onRetry?.(payload, message, job, wait, true); } catch (err) { console.error(`${job.type} onRetry failed`, err); }
+      log.warn("job.busy", { job: job.id, type: job.type, org: job.org_id, code, stage: ctx.stage, about, wait_s: Math.round(wait) });
+      try { def.onRetry?.(payload, message, job, wait, true, info); } catch (err) { recordError({ source: "job", code: "INTERNAL", message: `${job.type} onRetry failed`, error: err, jobId: job.id, orgId: job.org_id }); }
     } else if (isRetryable(e) && job.attempts < job.max_attempts) {
       const wait = backoffSeconds(job.attempts) * BACKOFF_SCALE;
-      run("UPDATE jobs SET status = 'queued', last_error = ?, run_at = ? WHERE id = ?", message, new Date(Date.now() + wait * 1000).toISOString(), job.id);
-      try { def.onRetry?.(payload, message, job, wait); } catch (err) { console.error(`${job.type} onRetry failed`, err); }
+      run("UPDATE jobs SET status = 'queued', last_error = ?, run_at = ? WHERE id = ?", `[${code}] ${message}`, new Date(Date.now() + wait * 1000).toISOString(), job.id);
+      log.warn("job.retry", { job: job.id, type: job.type, org: job.org_id, try: job.attempts, of: job.max_attempts, code, stage: ctx.stage, about, message, wait_s: Math.round(wait) });
+      try { def.onRetry?.(payload, message, job, wait, false, info); } catch (err) { recordError({ source: "job", code: "INTERNAL", message: `${job.type} onRetry failed`, error: err, jobId: job.id, orgId: job.org_id }); }
     } else {
-      run("UPDATE jobs SET status = 'failed', last_error = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?", message, job.id);
-      try { def.onFail?.(payload, message, job); } catch (err) { console.error(`${job.type} onFail failed`, err); }
+      // Failed for good: keep the whole story (code, stage, stack) under an error ID shown to the teacher.
+      info.errorId = recordError({ source: "job", code, message, error: e, jobId: job.id, orgId: job.org_id, route: job.type,
+        ref: [about, `try ${job.attempts} of ${job.max_attempts}`].filter(Boolean).join(" · ") });
+      run("UPDATE jobs SET status = 'failed', last_error = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?", `[${code}] ${message} (ref ${info.errorId})`, job.id);
+      // Handlers get the message with the error ID on the end, so every failure shown in the app can be looked up.
+      try { def.onFail?.(payload, `${message} · ref ${info.errorId}`, job, info); } catch (err) { recordError({ source: "job", code: "INTERNAL", message: `${job.type} onFail failed`, error: err, jobId: job.id, orgId: job.org_id }); }
     }
-  }
+  } finally { clearTimeout(timer); }
 }
 
 let ticking = false;

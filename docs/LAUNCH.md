@@ -39,6 +39,17 @@ Everything below is done in the Render dashboard, the Anthropic Console and the 
 - A sheet that fails for good is refunded automatically and can be marked again from the test page.
 - **Back up now** on the Platform page before you start; daily backups also run on their own (14 kept).
 
+## If something goes wrong
+
+- A teacher or parent sees a message ending in **"ref E-…"** (or "Reference: E-…" on an error screen). Ask them for it.
+- Open **Platform → Recent errors**, paste the reference, and click it: it says what happened, where (for marking, the
+  stage, e.g. "reading the pages"), for which institute and person, what the code means and what to do, plus the
+  technical detail for a developer.
+- Common ones: `AI_KEY_REJECTED` (check `PLATFORM_CLAUDE_KEY` on Render, or the school's own key), `AI_NO_CREDIT` (top up
+  the Anthropic account), `AI_BUSY` (only slower, nothing to do unless it lasts), `PAGE_MISSING` (re-upload that sheet),
+  `NO_CREDITS` (add credits to the school on the Platform page).
+- Failed sheets are refunded automatically; fix the cause and mark them again from the test page.
+
 ## What was load-tested
 
 `scripts/load-test.mjs` (500 students, 10 classes, server limited to one CPU core):

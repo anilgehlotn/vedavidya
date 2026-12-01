@@ -8,6 +8,7 @@ import fs from "node:fs";
 import { DATA_DIR } from "../db.js";
 import { listBackups, runBackup } from "../lib/backup.js";
 import { jobCounts } from "../lib/jobs.js";
+import { ERROR_CODES } from "../lib/errors.js";
 
 export const adminRoutes = Router();
 const SUPER = new Set((process.env.SUPER_ADMIN_EMAILS ?? "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean));
@@ -45,8 +46,35 @@ adminRoutes.get("/admin/status", superAdmin, (_req, res) => {
   let disk: { free_gb: number; total_gb: number } | null = null;
   try { const st = fs.statfsSync(DATA_DIR); disk = { free_gb: Math.round((st.bavail * st.bsize) / 1e8) / 10, total_gb: Math.round((st.blocks * st.bsize) / 1e8) / 10 }; } catch { /* not available */ }
   const m = process.memoryUsage();
+  // What each running job is doing right now (stage), longest-running first.
+  const running = all<{ id: string; type: string; org: string | null; stage: string | null; started_at: string; attempts: number }>(
+    `SELECT j.id, j.type, o.name AS org, j.stage, j.started_at, j.attempts FROM jobs j LEFT JOIN orgs o ON o.id = j.org_id
+     WHERE j.status = 'processing' ORDER BY j.started_at LIMIT 30`);
+  const errors_24h = one<{ n: number }>("SELECT count(*) n FROM error_log WHERE at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day')")!.n;
   res.json({ uptime_min: Math.round(process.uptime() / 60), memory_mb: Math.round(m.rss / 1048576), disk, sheets, oldest_queued: oldest,
-    queue: q, failed, ai: aiGateStats(), platform_key: Boolean(PLATFORM_KEY) });
+    queue: q, failed, running, errors_24h, ai: aiGateStats(), platform_key: Boolean(PLATFORM_KEY) });
+});
+
+// ---- Error log: every server error and failed job, by error ID ("ref E-7F3K2Q" on screen) ----
+adminRoutes.get("/admin/errors", superAdmin, (req, res) => {
+  const q = z.object({ source: z.enum(["http", "job", "process", "client"]).optional(), code: z.string().max(60).optional(),
+    q: z.string().max(100).optional(), limit: z.coerce.number().int().min(1).max(500).default(100) }).parse(req.query);
+  const where: string[] = [], args: unknown[] = [];
+  if (q.source) { where.push("e.source = ?"); args.push(q.source); }
+  if (q.code) { where.push("e.code = ?"); args.push(q.code); }
+  if (q.q) { where.push("(e.id = ? OR e.message LIKE ? OR e.ref LIKE ? OR e.request_id = ?)"); args.push(q.q.trim().toUpperCase(), `%${q.q}%`, `%${q.q}%`, q.q.trim()); }
+  const rows = all(`SELECT e.id, e.at, e.source, e.code, e.message, e.route, e.ref, e.request_id, e.job_id, o.name AS org, u.email AS user
+    FROM error_log e LEFT JOIN orgs o ON o.id = e.org_id LEFT JOIN users u ON u.id = e.user_id
+    ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY e.at DESC LIMIT ?`, ...args, q.limit);
+  const by_code = all("SELECT code, count(*) n FROM error_log WHERE at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day') GROUP BY code ORDER BY n DESC");
+  res.json({ errors: rows, by_code, codes: ERROR_CODES });
+});
+adminRoutes.get("/admin/errors/:id", superAdmin, (req, res) => {
+  const e = one(`SELECT e.*, o.name AS org, u.email AS user FROM error_log e LEFT JOIN orgs o ON o.id = e.org_id LEFT JOIN users u ON u.id = e.user_id WHERE e.id = ?`,
+    req.params.id.trim().toUpperCase());
+  if (!e) return res.status(404).json({ error: "No error with that ID (errors are kept 30 days)" });
+  const code = (e as { code?: string }).code;
+  res.json({ ...e, explanation: code ? ERROR_CODES[code] ?? null : null });
 });
 
 // ---- Credits across institutes ----

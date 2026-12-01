@@ -144,7 +144,7 @@ try {
   ok(await visible(f.locator(".state", { hasText: "No notices yet" })), "Notices: empty state");
   ok(await visible(f.locator(".plan-badge", { hasText: /credits/i })), "new institute's plan badge says Credits");
   await f.goto(BASE + "/app/batches");
-  await f.getByRole("button", { name: "+ Batch" }).click();
+  await f.getByRole("button", { name: "+ Batch" }).first().click(); // header button (the empty state has one too)
   await f.getByPlaceholder("e.g. NEET 2027 - Morning").fill("Morning A");
   await f.getByRole("button", { name: "Create batch" }).click();
   const toast = f.locator(".toast", { hasText: 'Batch "Morning A" created.' });

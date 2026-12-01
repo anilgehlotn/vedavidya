@@ -6,6 +6,8 @@ import path from "node:path";
 import { one, run } from "../db.js";
 import { storage } from "../lib/storage.js";
 import { decrypt } from "../secrets.js";
+import { AppError } from "../lib/errors.js";
+import { jobContext } from "../lib/jobs.js";
 import { GeneratedPaper, SheetEvaluation, PracticePlan, ReteachBrief, SubtopicTags, Question, PageIdentification, type Section } from "./schemas.js";
 
 // ---- Which model does which job ----
@@ -42,8 +44,11 @@ const MAX_REQUEST_BYTES = 30 * 1024 * 1024; // API request limit is 32 MB
 
 /** A user-facing AI problem. `retryable` says whether trying again later could help (busy/overloaded vs. a bad key);
  *  `busy` marks Claude's rate limit or overload, which the job queue waits out without using up the sheet's tries. */
-export class AiError extends Error {
-  constructor(message: string, public retryable = false, public busy = false) { super(message); }
+export class AiError extends AppError {
+  // In a request: "AI is off" is the user's to fix (400); Claude busy is 503; any other Claude failure is 502 (upstream).
+  constructor(message: string, retryable = false, busy = false, code = "AI_ERROR", cause?: unknown) {
+    super(code, message, { retryable, busy, cause, status: code === "AI_OFF" || code === "NO_PAGES" || code === "FILE_PROBLEM" ? 400 : busy ? 503 : 502 });
+  }
 }
 const retryableError = (e: unknown) =>
   e instanceof Anthropic.RateLimitError || e instanceof Anthropic.InternalServerError || e instanceof Anthropic.APIConnectionError ||
@@ -110,11 +115,11 @@ export const PLATFORM_KEY = (process.env.PLATFORM_CLAUDE_KEY ?? "").trim();
 
 function clientFor(orgId: string): { client: Anthropic; gate: Gate } {
   const org = one<{ is_demo: number; claude_key_enc: string | null }>("SELECT is_demo, claude_key_enc FROM orgs WHERE id = ?", orgId);
-  if (!org) throw new AiError("Institute not found.");
-  if (org.is_demo) throw new AiError("AI features are switched off in the public demo institute. Create your own institute to use them.");
+  if (!org) throw new AiError("Institute not found.", false, false, "AI_OFF");
+  if (org.is_demo) throw new AiError("AI features are switched off in the public demo institute. Create your own institute to use them.", false, false, "AI_OFF");
   // The institute's own key if it saved one (no credits charged); otherwise the platform's key (paid with credits).
   const key = decrypt(org.claude_key_enc) || PLATFORM_KEY;
-  if (!key) throw new AiError("AI isn't available yet: the Veda Vidya team hasn't switched it on. An admin can add the institute's own Claude key in Settings → AI engine.");
+  if (!key) throw new AiError("AI isn't available yet: the Veda Vidya team hasn't switched it on. An admin can add the institute's own Claude key in Settings → AI engine.", false, false, "AI_OFF");
   let c = clients.get(key);
   if (!c) { const gate = new Gate(key === PLATFORM_KEY ? PLATFORM_LIMIT : OWN_KEY_LIMIT); c = { client: makeClient(key, gate), gate }; clients.set(key, c); }
   return c;
@@ -124,6 +129,17 @@ export const forgetClients = () => clients.clear();
 /** Returns a user-facing reason AI can't run for this institute, or null when it's ready. */
 export function aiProblem(orgId: string): string | null {
   try { clientFor(orgId); return null; } catch (e) { return e instanceof AiError ? e.message : String(e); }
+}
+
+/** The error code for an SDK error (see lib/errors.ts). */
+function codeOf(e: unknown): string {
+  if (e instanceof Anthropic.AuthenticationError) return "AI_KEY_REJECTED";
+  if (e instanceof Anthropic.PermissionDeniedError) return "AI_NO_ACCESS";
+  if (e instanceof Anthropic.RateLimitError || (e instanceof Anthropic.APIError && e.status === 529)) return "AI_BUSY";
+  if (e instanceof Anthropic.BadRequestError) return /credit balance/i.test(e.message) ? "AI_NO_CREDIT" : "AI_REQUEST_INVALID";
+  if (e instanceof Anthropic.APIConnectionTimeoutError) return "AI_TIMEOUT";
+  if (e instanceof Anthropic.APIConnectionError) return "AI_NETWORK";
+  return "AI_ERROR";
 }
 
 function describeError(e: unknown): string {
@@ -152,7 +168,10 @@ async function structured<T>(orgId: string, opts: {
 }): Promise<T> {
   const { client, gate } = clientFor(orgId);
   const model = modelFor(orgId, opts.task) ?? MODELS.sonnet;
+  // When this runs inside a job, its time limit also cancels the request to Claude.
+  const signal = jobContext()?.signal;
   const release = await gate.acquire();
+  if (signal?.aborted) { release(); throw new AiError("The request to Claude was stopped (time limit reached).", true, false, "JOB_TIMEOUT"); }
   const run = async (withFallback: boolean) => {
     const params: any = {
       model,
@@ -162,13 +181,13 @@ async function structured<T>(orgId: string, opts: {
       messages: [{ role: "user", content: opts.content }],
     };
     if (withFallback) { params.betas = ["server-side-fallback-2026-07-01"]; params.fallbacks = "default"; }
-    const msg: any = await client.beta.messages.stream(params).finalMessage();
+    const msg: any = await client.beta.messages.stream(params, signal ? { signal } : undefined).finalMessage();
     recordUsage(orgId, opts.task, msg.model ?? model, msg.usage);
-    if (msg.stop_reason === "refusal") throw new AiError("Claude declined this request.");
-    if (msg.stop_reason === "max_tokens") throw new AiError("The response was too long. Try fewer questions or fewer pages.");
+    if (msg.stop_reason === "refusal") throw new AiError("Claude declined this request.", false, false, "AI_REFUSED");
+    if (msg.stop_reason === "max_tokens") throw new AiError("The response was too long. Try fewer questions or fewer pages.", false, false, "AI_TOO_LONG");
     const text = msg.content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
     try { return opts.format.parse(text) as T; }
-    catch { throw new AiError("Claude's answer couldn't be read. Please try again.", true); }
+    catch (e) { throw new AiError("Claude's answer couldn't be read. Please try again.", true, false, "AI_BAD_OUTPUT", e); }
   };
   try {
     try { return await run(HAS_FALLBACK.has(model)); }
@@ -180,10 +199,11 @@ async function structured<T>(orgId: string, opts: {
     if (e instanceof AiError) throw e;
     // The SDK checks structured output itself; an unreadable answer is worth another try.
     if (e instanceof Anthropic.AnthropicError && !(e instanceof Anthropic.APIError) && /parse/i.test(e.message))
-      throw new AiError("Claude's answer couldn't be read. Trying again usually fixes this.", true);
+      throw new AiError("Claude's answer couldn't be read. Trying again usually fixes this.", true, false, "AI_BAD_OUTPUT", e);
     const busy = e instanceof Anthropic.RateLimitError || (e instanceof Anthropic.APIError && e.status === 529);
     if (busy) gate.pause(BUSY_PAUSE_MS); // still busy after all the SDK's retries: give Claude a longer break
-    throw new AiError(describeError(e), retryableError(e), busy);
+    if (signal?.aborted) throw new AiError("The request to Claude was stopped (time limit reached).", true, false, "JOB_TIMEOUT", e);
+    throw new AiError(describeError(e), retryableError(e), busy, codeOf(e), e);
   } finally { release(); }
 }
 
@@ -253,12 +273,12 @@ async function fileBlocks(keys: string[]): Promise<Anthropic.Beta.BetaContentBlo
   const out: Anthropic.Beta.BetaContentBlockParam[] = [];
   for (const key of keys) {
     const mime = MIME[path.extname(key).toLowerCase()];
-    if (!mime) throw new AiError(`Unsupported file type: ${path.basename(key)}`);
+    if (!mime) throw new AiError(`Unsupported file type: ${path.basename(key)}`, false, false, "FILE_PROBLEM");
     let buf: Buffer;
-    try { buf = await storage.read(key); } catch { throw new AiError("An uploaded page is missing. Please upload this sheet again."); }
+    try { buf = await storage.read(key); } catch (e) { throw new AiError(`An uploaded page is missing (page file ${path.basename(key)}). Please upload this sheet again.`, false, false, "PAGE_MISSING", e); }
     const data = buf.toString("base64");
     total += data.length;
-    if (total > MAX_REQUEST_BYTES) throw new AiError("This answer sheet is too large to send in one go. Upload fewer or smaller pages.");
+    if (total > MAX_REQUEST_BYTES) throw new AiError("This answer sheet is too large to send in one go. Upload fewer or smaller pages.", false, false, "SHEET_TOO_LARGE");
     out.push(mime === "application/pdf"
       ? { type: "document", source: { type: "base64", media_type: "application/pdf", data } }
       : { type: "image", source: { type: "base64", media_type: mime as "image/jpeg", data } });
@@ -272,7 +292,7 @@ async function fileBlocks(keys: string[]): Promise<Anthropic.Beta.BetaContentBlo
  */
 export async function evaluateSheet(orgId: string, paper: { title: string; subject: string | null; sections: Section[]; marking_notes?: string | null }, files: string[],
   task: "marking" | "recheck" = "marking", part?: { first: number; total: number }) {
-  if (!files.length) throw new AiError("No pages uploaded for this student.");
+  if (!files.length) throw new AiError("No pages uploaded for this student.", false, false, "NO_PAGES");
   const key = paper.sections.flatMap((s) => s.questions).map((q) => ({
     id: q.id, type: q.type, marks: q.marks, negative_marks: q.negative_marks, question: q.text,
     options: q.options.length ? q.options : undefined,

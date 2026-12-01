@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { PageSkeleton, useFocusTrap } from "../../components/ui";
+import { ErrorBoundary } from "../../components/ErrorBoundary";
 import { Icon, type IconName } from "../../components/icons";
 import { useAuth } from "../../lib/auth";
 import { api } from "../../lib/api";
@@ -182,7 +183,7 @@ export default function AppLayout() {
         </div>
       )}
 
-      <main className="shell-main" id="main" tabIndex={-1}><Outlet /></main>
+      <main className="shell-main" id="main" tabIndex={-1}><ErrorBoundary key={loc.pathname} compact><Outlet /></ErrorBoundary></main>
       {search && <SearchDialog user={user} items={items} onClose={() => setSearch(false)} />}
     </div>
   );

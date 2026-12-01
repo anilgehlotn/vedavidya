@@ -17,7 +17,8 @@ const fmt = (n: number) => (Math.round(n * 100) / 100).toLocaleString("en-IN");
 
 interface Status { uptime_min: number; memory_mb: number; disk: { free_gb: number; total_gb: number } | null; oldest_queued: string | null; platform_key: boolean;
   sheets: { waiting: number; marked_today: number; failed_today: number }; queue: { type: string; status: string; n: number }[];
-  failed: { type: string; last_error: string | null; n: number }[]; ai: { key: string; running: number; waiting: number; limit: number; paused: boolean }[] }
+  failed: { type: string; last_error: string | null; n: number }[]; ai: { key: string; running: number; waiting: number; limit: number; paused: boolean }[];
+  running: { id: string; type: string; org: string | null; stage: string | null; started_at: string; attempts: number }[]; errors_24h: number }
 const JOB: Record<string, string> = { mark_attempt: "Marking sheets", process_document: "Reading uploads", import_paper: "Reading papers", generate_paper: "Writing papers",
   identify_pages: "Matching pages to students", build_practice: "Fix-it practice", reteach_brief: "Re-teach briefs", tag_subtopics: "Tagging topics", question_assist: "Question help", send_report: "Report emails" };
 const minutesAgo = (s: string) => Math.max(0, Math.round((Date.now() - Date.parse(s.replace(" ", "T") + "Z")) / 60000));
@@ -45,7 +46,62 @@ function SystemStatus() {
         {busy.length ? busy.map((q) => <span key={q.type + q.status} className="badge" style={{ marginRight: 6 }}>{JOB[q.type] ?? q.type}: {q.n} {q.status === "processing" ? "running" : "waiting"}</span>) : <span className="muted">Nothing in the queue.</span>}
         {d.ai.map((a) => <span key={a.key} className={`badge ${a.paused ? "amber" : ""}`} style={{ marginRight: 6 }}>Claude ({a.key}): {a.running}/{a.limit} at once{a.waiting ? `, ${a.waiting} waiting` : ""}{a.paused ? ", paused: Claude said busy" : ""}</span>)}
       </div>
+      {d.running.length > 0 && (
+        <details className="small"><summary>What's running now ({d.running.length})</summary>
+          {d.running.map((r) => <div key={r.id} className="muted">{JOB[r.type] ?? r.type} · {r.org ?? "—"} · {r.stage ?? "starting"} · {minutesAgo(r.started_at)} min{r.attempts > 1 ? ` · try ${r.attempts}` : ""}</div>)}
+        </details>)}
       {d.failed.length > 0 && <div className="small"><b>Failed in the last 24 h:</b>{d.failed.map((f, i) => <div key={i} className="muted">{f.n} × {JOB[f.type] ?? f.type}: {f.last_error ?? "unknown error"}</div>)}</div>}
+      <div className="small muted">{d.errors_24h ? `${d.errors_24h} error${d.errors_24h > 1 ? "s" : ""} recorded in the last 24 h (see Recent errors below).` : "No errors recorded in the last 24 h."}</div>
+    </div>
+  );
+}
+
+interface ErrRow { id: string; at: string; source: string; code: string | null; message: string; route: string | null; ref: string | null; request_id: string | null; job_id: string | null; org: string | null; user: string | null }
+const SOURCE: Record<string, string> = { http: "Server", job: "AI / background job", process: "Server crash", client: "Browser" };
+/** Every recorded error, searchable by the error ID people quote ("ref E-7F3K2Q"); click one for the full detail. */
+function ErrorLog() {
+  const [q, setQ] = useState("");
+  const [source, setSource] = useState("");
+  const [search, setSearch] = useState("");
+  const list = useApi<{ errors: ErrRow[]; by_code: { code: string | null; n: number }[]; codes: Record<string, string> }>(
+    `/admin/errors?limit=50${source ? `&source=${source}` : ""}${search ? `&q=${encodeURIComponent(search)}` : ""}`);
+  const [open, setOpen] = useState<string | null>(null);
+  const detail = useApi<ErrRow & { detail: string | null; explanation: string | null }>(open ? `/admin/errors/${open}` : null);
+  return (
+    <div className="card card-pad stack" style={{ marginBottom: 16 }}>
+      <div className="row between wrap"><b>Recent errors</b><span className="small muted">Kept 30 days. Search the reference people send you (e.g. E-7F3K2Q).</span></div>
+      <form className="row wrap" style={{ gap: 8 }} onSubmit={(e) => { e.preventDefault(); setSearch(q.trim()); }}>
+        <input className="input" style={{ maxWidth: 260 }} aria-label="Search errors" placeholder="Error ID, request ID or words" value={q} onChange={(e) => setQ(e.target.value)} />
+        <select className="input" style={{ maxWidth: 200 }} aria-label="Where" value={source} onChange={(e) => setSource(e.target.value)}>
+          <option value="">Everywhere</option>{Object.entries(SOURCE).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+        </select>
+        <button className="btn btn-ghost btn-sm">Search</button>
+      </form>
+      {list.data?.by_code.length ? <div className="small">{list.data.by_code.map((c) => <span key={c.code ?? "-"} className="badge" style={{ marginRight: 6 }} title={c.code ? list.data!.codes[c.code] : undefined}>{c.code ?? "—"}: {c.n} today</span>)}</div> : null}
+      {list.loading ? <Loading lines={3} /> : list.error && !list.data ? <ErrorState error={list.error} onRetry={() => list.reload()} />
+        : !list.data?.errors.length ? <p className="small muted" style={{ margin: 0 }}>{search ? "No error matches that search." : "No errors recorded. 🎉"}</p> : (
+        <div className="table-wrap"><table className="t">
+          <thead><tr><th>When</th><th>Reference</th><th>Where</th><th>What happened</th><th>Institute</th></tr></thead>
+          <tbody>{list.data.errors.map((e) => (
+            <tr key={e.id} style={{ cursor: "pointer" }} onClick={() => setOpen(open === e.id ? null : e.id)}>
+              <td className="small">{new Date(e.at).toLocaleString("en-IN", { dateStyle: "short", timeStyle: "short" })}</td>
+              <td className="small"><b>{e.id}</b>{e.code && <div className="muted">{e.code}</div>}</td>
+              <td className="small">{SOURCE[e.source] ?? e.source}{e.route && <div className="muted">{e.route}</div>}</td>
+              <td className="small">{e.message.slice(0, 160)}{e.ref && <div className="muted">{e.ref}</div>}</td>
+              <td className="small">{e.org ?? "—"}{e.user && <div className="muted">{e.user}</div>}</td>
+            </tr>))}
+          </tbody>
+        </table></div>
+      )}
+      {open && (detail.loading ? <Loading lines={4} /> : detail.data && (
+        <div className="panel-card small" role="region" aria-label={`Error ${detail.data.id}`}>
+          <div className="row between"><b>{detail.data.id}{detail.data.code ? ` · ${detail.data.code}` : ""}</b><button className="btn btn-ghost btn-sm" onClick={() => setOpen(null)}>Close</button></div>
+          {detail.data.explanation && <div><b>What it means:</b> {detail.data.explanation}</div>}
+          <div><b>Message:</b> {detail.data.message}</div>
+          {detail.data.ref && <div><b>About:</b> {detail.data.ref}</div>}
+          <div className="muted">{[detail.data.request_id && `request ${detail.data.request_id}`, detail.data.job_id && `job ${detail.data.job_id}`].filter(Boolean).join(" · ")}</div>
+          {detail.data.detail && <pre style={{ whiteSpace: "pre-wrap", fontSize: 11, maxHeight: 260, overflow: "auto", background: "var(--bg-2)", padding: 10, borderRadius: 8, margin: 0 }}>{detail.data.detail}</pre>}
+        </div>))}
     </div>
   );
 }
@@ -80,6 +136,7 @@ export default function Platform() {
         <button className="btn btn-ghost" disabled={busy} onClick={() => act(() => api("/admin/backup", { body: {} }), "Backup saved.")}>Back up now</button>
       </PageTitle>
       <SystemStatus />
+      <ErrorLog />
       {settings.data && !settings.data.platform_key && <div className="error-box" style={{ marginBottom: 14 }}>The platform Claude key isn't set (PLATFORM_CLAUDE_KEY). Until it is, only institutes with their own key can use AI.</div>}
 
       <div className="card" style={{ marginBottom: 16 }}>

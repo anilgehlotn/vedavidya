@@ -157,6 +157,8 @@ http.createServer((req, res) => {
     // Test control: the text of the latest requests (to check what the app told the model).
     if (url.pathname === "/__recent") return send(res, 200, recent);
     // Test control: the next N answers are unreadable text (to exercise the app's job retries).
+    // Test control: back to the starting behaviour.
+    if (url.pathname === "/__reset") { for (const k of Object.keys(mode)) delete mode[k]; mode.garbage = 0; return send(res, 200, mode); }
     if (url.pathname === "/__mode") { try { Object.assign(mode, JSON.parse(Buffer.concat(chunks).toString() || "{}")); } catch { /* ignore */ } return send(res, 200, mode); }
     // ---- Stand-in for the Resend email API (RESEND_BASE_URL=http://localhost:4999, key starting re_test) ----
     if (url.pathname === "/__emails") return send(res, 200, emails);
@@ -173,6 +175,8 @@ http.createServer((req, res) => {
     }
     const key = req.headers["x-api-key"] ?? String(req.headers.authorization ?? "").replace(/^Bearer /, "");
     if (!key || !VALID_KEY.test(String(key))) return apiError(res, 401, "authentication_error", "invalid x-api-key");
+    // Test control: keys listed in mode.revoked stop working (a school's key revoked after it was saved).
+    if ((mode.revoked ?? []).includes(String(key))) return apiError(res, 401, "authentication_error", "invalid x-api-key");
 
     if (req.method === "GET" && url.pathname.startsWith("/v1/models/")) {
       stats.models++;
@@ -205,7 +209,7 @@ http.createServer((req, res) => {
       stats.byModel = stats.byModel ?? {};
       stats.byModel[body.model] = (stats.byModel[body.model] ?? 0) + 1;
       if (body.fallbacks && /haiku/.test(body.model)) stats.haikuWithFallback = (stats.haikuWithFallback ?? 0) + 1;
-      if (Math.random() < FAIL_RATE) {
+      if (Math.random() < (mode.failRate ?? FAIL_RATE)) {
         stats.failsInjected++;
         return Math.random() < 0.5
           ? apiError(res, 429, "rate_limit_error", "rate limited", { "retry-after": "1" })

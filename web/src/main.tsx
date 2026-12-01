@@ -9,6 +9,8 @@ import "./site.css";
 // Lets CSS hide scroll-reveal elements only when JS can reveal them again.
 document.documentElement.classList.add("js");
 import { AuthProvider } from "./lib/auth";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { installGlobalErrorReporting } from "./lib/errorReport";
 import { ToastProvider } from "./components/toast";
 import SiteLayout from "./pages/site/SiteLayout";
 import Home from "./pages/site/Home";
@@ -35,8 +37,11 @@ import ReviewMapping from "./pages/app/ReviewMapping";
 const Router = ({ children }: { children: React.ReactNode }) =>
   DEMO ? <MemoryRouter>{children}</MemoryRouter> : <BrowserRouter>{children}</BrowserRouter>;
 
+if (!DEMO) installGlobalErrorReporting();
+
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
+    <ErrorBoundary>
     <Router>
       {DEMO && <DemoBanner />}
       <ToastProvider>
@@ -78,5 +83,6 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
       </AuthProvider>
       </ToastProvider>
     </Router>
+    </ErrorBoundary>
   </React.StrictMode>,
 );

@@ -30,7 +30,7 @@ export type Mode = "mixed" | "sonnet" | "opus";
 export const DEFAULT_MODE_MULTIPLIERS: Record<Mode, number> = { mixed: 1, sonnet: 5, opus: 10 };
 
 /** Thrown when an institute can't pay for an AI action. Shown to the user as is (HTTP 402). */
-export class CreditError extends PermanentError { status = 402; }
+export class CreditError extends PermanentError { constructor(message: string) { super(message, "NO_CREDITS", { status: 402 }); } }
 
 const setting = (key: string) => one<{ value: string }>("SELECT value FROM platform_settings WHERE key = ?", key)?.value;
 export function prices(): Record<CreditAction, number> {

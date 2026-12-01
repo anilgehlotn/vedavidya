@@ -8,7 +8,7 @@ import { rateLimit } from "../ratelimit.js";
 // Each AI paper costs API credits; cap how many an institute can start in a short time.
 const aiPaperLimit = rateLimit("ai-paper", 30, 60 * 60 * 1000, (r) => r.user?.org_id ?? r.ip ?? "?");
 import { generatePaper, importPaper, tagSubtopics, aiProblem, assistQuestion, type AssistAction, type PaperSpec, type ImportMeta } from "../ai/claude.js";
-import { enqueueJob, registerJob } from "../lib/jobs.js";
+import { enqueueJob, registerJob, stage } from "../lib/jobs.js";
 import { createDocument, processDocument } from "../lib/documents.js";
 import { FileProblem } from "../lib/files.js";
 import { takeUploads } from "./uploads.js";
@@ -102,7 +102,8 @@ const savePaper = (id: string, paper: { title: string; instructions: string; sec
 
 registerJob<{ paper_id: string; org_id: string; spec: PaperSpec; charge_ref?: string | null }>("generate_paper", {
   concurrency: 2,
-  run: async ({ paper_id, org_id, spec }) => savePaper(paper_id, await generatePaper(org_id, spec)),
+  describe: ({ paper_id }) => `paper ${paper_id}`,
+  run: async ({ paper_id, org_id, spec }) => { stage("writing the paper with AI"); const p = await generatePaper(org_id, spec); stage("saving"); return savePaper(paper_id, p); },
   onRetry: (p, msg) => run("UPDATE question_papers SET error = ? WHERE id = ?", `Retrying: ${msg}`, p.paper_id),
   onFail: (p, msg) => { failPaper(p.paper_id, msg); refund(p.org_id, p.charge_ref); },
 });
@@ -125,11 +126,17 @@ paperRoutes.post("/papers/generate", staff, aiPaperLimit, (req, res) => {
 interface ImportJob { paper_id: string; org_id: string; paper_doc: string; key_doc: string | null; meta: ImportMeta; charge_ref?: string | null }
 registerJob<ImportJob>("import_paper", {
   concurrency: 2,
+  describe: ({ paper_id }) => `paper ${paper_id}`,
   run: async ({ paper_id, org_id, paper_doc, key_doc, meta }) => {
+    stage("reading the uploaded paper");
     const paperPages = (await processDocument(paper_doc)).map((p) => p.storage_key);
+    stage("reading the uploaded answer key");
     const keyPages = key_doc ? (await processDocument(key_doc)).map((p) => p.storage_key) : [];
     if (paperPages.length + keyPages.length > 100) throw new FileProblem("The paper and answer key together have more than 100 pages. Upload fewer pages.");
-    savePaper(paper_id, await importPaper(org_id, paperPages, keyPages, meta));
+    stage(`transcribing ${paperPages.length + keyPages.length} page(s) with AI`);
+    const p = await importPaper(org_id, paperPages, keyPages, meta);
+    stage("saving");
+    savePaper(paper_id, p);
   },
   onRetry: (p, msg) => run("UPDATE question_papers SET error = ? WHERE id = ?", `Retrying: ${msg}`, p.paper_id),
   onFail: (p, msg) => { failPaper(p.paper_id, msg); refund(p.org_id, p.charge_ref); },

@@ -13,7 +13,7 @@ trap cleanup EXIT
 start() { # start [fresh]
   pkill -f "src/index.ts" 2>/dev/null; sleep 1
   if [ "${1:-}" = fresh ]; then DATA="$WORK/data-$RANDOM"; mkdir -p "$DATA"; (cd "$ROOT/server" && DATA_DIR="$DATA" npx tsx src/seed.ts >/dev/null 2>&1); fi
-  (cd "$ROOT/server" && exec env RESEND_API_KEY=re_test_key RESEND_BASE_URL=http://localhost:4999 JOB_BACKOFF_SCALE=0.05 \
+  (cd "$ROOT/server" && exec env ENABLE_TEST_ROUTES=1 RESEND_API_KEY=re_test_key RESEND_BASE_URL=http://localhost:4999 JOB_BACKOFF_SCALE=0.05 \
     SUPER_ADMIN_EMAILS=root-admin@example.com PLATFORM_CLAUDE_KEY=sk-ant-test-valid-platform-key NODE_ENV=production \
     JWT_SECRET=test-secret-0123456789abcdef0123456789abcdef DATA_DIR="$DATA" SEED_DEMO=true ALLOW_SIGNUP=true PORT=$PORT \
     ANTHROPIC_BASE_URL=http://localhost:4999 nohup npx tsx src/index.ts >>"$DATA/server.log" 2>&1) &
@@ -36,9 +36,10 @@ MOCK_FAIL_RATE=0.2 node scripts/mock-claude.mjs >"$WORK/mock.log" 2>&1 & MOCK=$!
 sleep 1
 start fresh; step "API suite" env DATA_DIR="$DATA" node scripts/e2e-api.mjs
 start fresh; step "institute scenario" node scripts/e2e-institute.mjs
+start fresh; step "several schools at once" env DATA_DIR="$DATA" node scripts/e2e-schools.mjs
 start fresh; R=$(node scripts/e2e-restart.mjs start | tail -1)
 pkill -9 -f "src/index.ts" 2>/dev/null; sleep 1; start; step "restart recovery" node scripts/e2e-restart.mjs check "$R"
-for s in e2e-ui-shell e2e-ui-phase2 e2e-ui-phase4 e2e-ui-phase5; do start fresh; step "$s" node "scripts/$s.mjs"; done
+for s in e2e-ui-shell e2e-ui-phase2 e2e-ui-phase4 e2e-ui-phase5 e2e-ui-errors; do start fresh; step "$s" node "scripts/$s.mjs"; done
 
 echo
 if [ ${#FAILED[@]} -eq 0 ]; then echo "✓ everything passed"; else echo "✗ failed: ${FAILED[*]}"; exit 1; fi

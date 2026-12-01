@@ -9,7 +9,8 @@ import sharp from "sharp";
 import { groupPages } from "../lib/sheetmap.js";
 import { CreditError } from "../lib/credits.js";
 import { storage } from "../lib/storage.js";
-import { enqueueJob, latestJob, PermanentError, registerJob } from "../lib/jobs.js";
+import { log } from "../lib/log.js";
+import { enqueueJob, latestJob, PermanentError, registerJob, stage, checkStopped } from "../lib/jobs.js";
 import { createDocument, deleteDocuments, documentPages, documentsOfTest, getDocument, onDocumentReady } from "../lib/documents.js";
 import { FileProblem } from "../lib/files.js";
 import { takeUploads } from "./uploads.js";
@@ -198,7 +199,7 @@ testRoutes.get("/tests/:id", staff, (req, res) => {
   if (t.results_published)
     for (const m of all<{ id: string }>("SELECT a.id FROM attempts a WHERE a.test_id = ? AND a.score IS NOT NULL AND NOT EXISTS (SELECT 1 FROM share_tokens s WHERE s.attempt_id = a.id)", t.id))
       run("INSERT OR IGNORE INTO share_tokens (token, attempt_id) VALUES (?, ?)", crypto.randomBytes(12).toString("base64url"), m.id);
-  const attempts = all<any>(`SELECT a.id, a.status, a.score, a.max_score, a.error, a.reviewed, a.files, a.submitted_at,
+  const attempts = all<any>(`SELECT a.id, a.status, a.score, a.max_score, a.error, a.error_code, a.error_ref, a.reviewed, a.files, a.submitted_at,
       CASE WHEN a.reviewed = 0 AND a.evaluation IS NOT NULL AND json_valid(a.evaluation)
         THEN (SELECT count(*) FROM json_each(a.evaluation, '$.questions') WHERE json_extract(value, '$.needs_review') IN (1, 'true')) ELSE 0 END AS checks,
       (SELECT d.status FROM documents d WHERE d.attempt_id = a.id AND d.status IN ('queued','processing') ORDER BY d.created_at DESC LIMIT 1) AS processing,
@@ -406,7 +407,9 @@ testRoutes.delete("/documents/:id", staff, wrap(async (req, res) => {
 const IDENTIFY_BATCH = 8; // pages per AI request
 registerJob<{ document_id: string; org_id: string; charge_ref: string | null }>("identify_pages", {
   concurrency: 2,
+  describe: ({ document_id }) => `class scan ${document_id}`,
   run: async ({ document_id, org_id }) => {
+    stage("finding each student's pages with AI");
     const d = getDocument(document_id);
     if (!d || !d.test_id) return;
     const roster = all<{ id: string; name: string; roll: string | null }>(`SELECT a.id, u.name, e.roll_no AS roll FROM attempts a JOIN users u ON u.id = a.student_id
@@ -629,7 +632,7 @@ async function gradeInChunks(orgId: string, paper: Paper, files: string[], size:
   for (let start = 0; start < files.length; start += Math.max(1, size - 1)) {
     const slice = files.slice(start, start + size);
     const part = await evaluateSheet(orgId, paper, slice, "marking", { first: start + 1, total: files.length });
-    if (!Array.isArray(part?.questions)) throw new AiError("Claude's answer couldn't be read. Please try again.", true);
+    if (!Array.isArray(part?.questions)) throw new AiError("Claude's answer couldn't be read. Please try again.", true, false, "AI_BAD_OUTPUT");
     parts.push(part);
     if (start + size >= files.length) break;
   }
@@ -671,42 +674,57 @@ export function withD6<T extends { questions: unknown[] } | null>(ev: T): T {
 }
 const clamp01 = (v: unknown) => Math.min(1, Math.max(0, Number(v) || 0));
 
+// The marking pipeline for one answer sheet. Each step is a named stage (saved on the job, so a failure says where it
+// happened): checking the paper → reading the pages → marking with AI (whole sheet, or in parts for long or unclear
+// sheets) → second check of doubtful answers → working out the score → saving. Errors carry a code (lib/errors.ts);
+// the job queue retries what can be retried and records the rest with an error ID shown to the teacher.
 async function runEvaluation(attemptId: string) {
+  stage("checking the paper");
   const a = one<any>("SELECT * FROM attempts WHERE id = ?", attemptId);
-  if (!a) return;
+  if (!a) return { skipped: "sheet deleted" }; // deleted while queued: nothing to do
   const paper = paperFor(a.test_id);
   const t = one<{ org_id: string }>("SELECT org_id FROM tests WHERE id = ?", a.test_id);
-  if (!t) return;
+  if (!t) return { skipped: "test deleted" };
   const problem = paperProblem(paper);
-  if (problem) throw new PermanentError(problem);
+  if (problem) throw new PermanentError(problem, "PAPER_NOT_READY");
   const files = json<string[]>(a.files, []);
-  if (!files.length) throw new PermanentError("No pages uploaded for this student.");
+  if (!files.length) throw new PermanentError("No pages uploaded for this student.", "NO_PAGES");
+  stage("reading the pages");
+  const missing: string[] = [];
+  for (const [i, f] of files.entries()) if (!(await storage.exists(f))) missing.push(`page ${i + 1}`);
+  if (missing.length) throw new PermanentError(`${missing.join(", ")} of this sheet ${missing.length > 1 ? "are" : "is"} missing on the server. Upload this student's sheet again.`, "PAGE_MISSING");
   run("UPDATE attempts SET status = 'evaluating' WHERE id = ?", attemptId);
   {
+    stage(files.length > WHOLE_SHEET_PAGES ? `marking with AI in parts (${files.length} pages)` : `marking with AI (${files.length} page${files.length > 1 ? "s" : ""})`);
     // D6: one request per sheet; long sheets (over 12 pages) are marked in chunks, and a sheet whose answers come
     // back mostly low-confidence is marked again in smaller chunks, keeping the surer result for each question.
     let ev: SheetEvaluation, grading: "whole" | "chunked" | "whole+chunked";
     if (files.length > WHOLE_SHEET_PAGES) { ev = await gradeInChunks(t.org_id, paper!, files, CHUNK_PAGES); grading = "chunked"; }
     else {
       ev = await evaluateSheet(t.org_id, paper!, files, "marking");
-      if (!Array.isArray(ev?.questions)) throw new AiError("Claude's answer couldn't be read. Please try again.");
+      if (!Array.isArray(ev?.questions)) throw new AiError("Claude's answer couldn't be read. Please try again.", true, false, "AI_BAD_OUTPUT");
       const tried = ev.questions.filter((q) => q.attempted);
       if (files.length >= 2 && tried.length && tried.filter((q) => q.confidence === "low").length / tried.length >= 0.5) {
+        stage("marking again in parts (handwriting was unclear)");
         const again = await gradeInChunks(t.org_id, paper!, files, Math.max(1, Math.ceil(files.length / 2)));
         ev = preferSurer(ev, again); grading = "whole+chunked";
       } else grading = "whole";
     }
-    if (!Array.isArray(ev?.questions)) throw new AiError("Claude's answer couldn't be read. Please try again.");
+    if (!Array.isArray(ev?.questions)) throw new AiError("Claude's answer couldn't be read. Please try again.", true, false, "AI_BAD_OUTPUT");
+    checkStopped();
+    stage("working out the score");
     const questions = questionsOf(paper!.sections);
     scoreEvaluation(ev, questions);
     // Unsure answers are always flagged; in mixed mode doubtful ones are also marked again by a stronger model.
     for (const qe of ev.questions as CheckedQ[]) if (qe.confidence === "low") { qe.needs_review = true; qe.check_note = "Handwriting was hard to read. Please check."; }
     const doubtful = modelFor(t.org_id, "recheck") ? doubtfulQuestions(ev, questions) : [];
     if (doubtful.length) {
+      stage(`second check of ${doubtful.length} doubtful answer${doubtful.length > 1 ? "s" : ""}`);
       const subset = { ...paper!, sections: paper!.sections.map((sec) => ({ ...sec, questions: sec.questions.filter((q) => doubtful.includes(q.id)) })).filter((sec) => sec.questions.length) };
       let second: SheetEvaluation | null = null;
       try { second = await evaluateSheet(t.org_id, subset, files, "recheck"); if (second?.questions) scoreEvaluation(second, questions); }
-      catch (e) { console.error(`Second check failed for ${attemptId}:`, e instanceof AiError ? e.message : e); }
+      // The second check only improves the result: if it fails, the first marking stands (and the reason is logged).
+      catch (e) { if ((e as AiError)?.code === "JOB_TIMEOUT") throw e; log.warn("marking.second_check_failed", { attempt: attemptId, code: (e as AiError)?.code, message: (e as Error)?.message }); }
       mergeSecondCheck(ev, second, doubtful, questions);
     }
     const score = scoreEvaluation(ev, questions);
@@ -714,7 +732,9 @@ async function runEvaluation(attemptId: string) {
     for (const qe of ev.questions as (CheckedQ & { ai_marks?: number })[]) qe.ai_marks = qe.marks_awarded;
     (ev as SheetEvaluation & { meta?: unknown }).meta = { model: modelFor(t.org_id, "marking"), recheck_model: modelFor(t.org_id, "recheck"), marked_at: new Date().toISOString(), grading, pages: files.length };
     withD6(ev);
-    run("UPDATE attempts SET status = 'evaluated', error = NULL, evaluation = ?, score = ?, max_score = ?, reviewed = 0, evaluated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    checkStopped(); // a try that ran out of time must not save over a newer one
+    stage("saving");
+    run("UPDATE attempts SET status = 'evaluated', error = NULL, error_code = NULL, error_ref = NULL, evaluation = ?, score = ?, max_score = ?, reviewed = 0, evaluated_at = CURRENT_TIMESTAMP WHERE id = ?",
       JSON.stringify(ev), score, paper!.total_marks, attemptId);
     // A re-marked sheet gets a fresh Fix-it plan (if results are already out).
     if (one("SELECT 1 FROM practice_sets WHERE attempt_id = ?", attemptId)) {
@@ -728,13 +748,18 @@ async function runEvaluation(attemptId: string) {
 // backoff; when Claude is busy the sheet waits in the queue without losing a try.
 registerJob<{ attempt_id: string; org_id?: string; charge_ref?: string | null }>("mark_attempt", {
   concurrency: Math.max(1, Number(process.env.EVAL_CONCURRENCY ?? 16)),
+  timeoutMs: Number(process.env.MARK_TIMEOUT_MS ?? 20 * 60_000),
+  describe: ({ attempt_id }) => `sheet ${attempt_id}`,
   run: ({ attempt_id }) => runEvaluation(attempt_id),
-  onRetry: ({ attempt_id }, message, job, wait, busy) =>
-    run("UPDATE attempts SET status = 'evaluating', error = ? WHERE id = ?", busy
+  onRetry: ({ attempt_id }, message, job, wait, busy, info) =>
+    run("UPDATE attempts SET status = 'evaluating', error = ?, error_code = ? WHERE id = ?", busy
       ? `Claude is busy right now, so this sheet is waiting its turn. It will be marked automatically (next try in about ${Math.round(wait)} s).`
-      : `Try ${job.attempts} of ${job.max_attempts} failed (${message}). Trying again in ${Math.round(wait)} s.`, attempt_id),
-  onFail: ({ attempt_id, org_id, charge_ref }, message) => {
-    run("UPDATE attempts SET status = 'failed', error = ? WHERE id = ?", message, attempt_id);
+      : `Try ${job.attempts} of ${job.max_attempts} failed${info.stage ? ` while ${info.stage}` : ""} (${message}). Trying again in ${Math.round(wait)} s.`, info.code, attempt_id),
+  onFail: ({ attempt_id, org_id, charge_ref }, _message, _job, info) => {
+    // The teacher sees what went wrong, where, and an error ID to quote; the full detail is in the error log.
+    const where = info.stage ? ` (failed while ${info.stage})` : "";
+    run("UPDATE attempts SET status = 'failed', error = ?, error_code = ?, error_ref = ? WHERE id = ?",
+      `${info.message}${where} · ref ${info.errorId}`, info.code, info.errorId, attempt_id);
     refund(org_id, charge_ref, "Refund: the sheet couldn't be marked");
   },
 });

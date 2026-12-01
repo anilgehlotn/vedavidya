@@ -372,3 +372,18 @@ CREATE TABLE IF NOT EXISTS report_sends (
 CREATE INDEX IF NOT EXISTS idx_report_sends_test ON report_sends(test_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_report_sends_org ON report_sends(org_id, created_at);
 `);
+
+// ---- Production debugging (additive): every server error and failed job is kept for 30 days with an error ID that
+// users see on screen ("ref E-7F3K2Q"), so a reported problem can be found at once. Jobs record the stage they are in.
+db.exec(`
+CREATE TABLE IF NOT EXISTS error_log (
+  id TEXT PRIMARY KEY, at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  source TEXT NOT NULL, code TEXT, message TEXT NOT NULL, detail TEXT,
+  org_id TEXT, user_id TEXT, route TEXT, request_id TEXT, job_id TEXT, ref TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_error_log_at ON error_log(at);
+CREATE INDEX IF NOT EXISTS idx_error_log_org ON error_log(org_id, at);
+`);
+addColumn("jobs", "stage", "TEXT");
+addColumn("attempts", "error_code", "TEXT");
+addColumn("attempts", "error_ref", "TEXT");

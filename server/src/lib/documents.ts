@@ -5,7 +5,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { all, json, one, run, uid } from "../db.js";
 import { storage, makeTemp, cleanTemp } from "./storage.js";
-import { enqueueJob, registerJob } from "./jobs.js";
+import { enqueueJob, registerJob, stage } from "./jobs.js";
 import { extractZip, FileProblem, normaliseImage, renderPdf, type RenderedPage } from "./files.js";
 import { LIMITS, type UploadPurpose } from "./limits.js";
 import { partPath, type UploadSession } from "../routes/uploads.js";
@@ -111,9 +111,13 @@ export function onDocumentReady(purpose: UploadPurpose, ready: ReadyHook, failed
 
 registerJob<{ document_id: string }>("process_document", {
   concurrency: Number(process.env.RENDER_CONCURRENCY ?? 1), // rendering is CPU- and memory-heavy
+  describe: ({ document_id }) => `upload ${document_id}`,
+  timeoutMs: 15 * 60_000,
   run: async ({ document_id }) => {
+    stage("turning the upload into page images");
     const pages = await processDocument(document_id);
     const doc = getDocument(document_id)!;
+    stage("attaching the pages");
     await readyHooks.get(doc.purpose)?.(doc);
     return { pages: pages.length };
   },
