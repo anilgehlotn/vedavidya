@@ -163,6 +163,7 @@ Run `npm audit --omit=dev` before each release.
 |---|---|---|
 | `CLAUDE_MODEL_STRONG` / `_MID` / `_FAST` | `claude-opus-5-5` / `claude-sonnet-5-5` / `claude-haiku-5-5` | Models behind each tier. Each institute picks Mixed (Opus writes papers and answer keys, Haiku marks, Sonnet re-checks doubtful answers), Sonnet-only or Opus-only in Settings → AI engine |
 | `JWT_SECRET` | dev value | **Required in production**. Also encrypts stored API keys, so if you change it, re-enter the key |
+| `KEY_SECRET` | `JWT_SECRET` | Optional separate secret for encrypting institutes' own Claude keys. Set it so you can change `JWT_SECRET` (signing everyone out) without re-entering keys; if you change `KEY_SECRET` itself, keys must be re-entered |
 | `ALLOW_SIGNUP` | `true` | Set `false` to stop strangers creating institutes from the login page |
 | `SEED_DEMO` | `true` (Docker) | Creates the public demo institute on first start |
 | `DEMO_RESEED` | empty | `true` replaces an existing demo institute with the current one on start (set once, then remove) |
