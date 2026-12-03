@@ -18,9 +18,12 @@ Everything below is done in the Render dashboard, the Anthropic Console and the 
 
 ## 2. Anthropic (Console → Settings → Limits)
 
-- Your account's **rate-limit tier** decides how fast big batches are marked. New accounts start on the lowest tier, which
-  has much lower limits than the higher ones; the tier goes up as you buy credits. Buy enough credits before launch to move up a
-  tier or two, and check the limits page for your current numbers.
+- Your account's **rate-limit tier** decides how fast big batches are marked. New accounts can start on an
+  **Evaluation** tier with lower limits; Anthropic raises them automatically as the account builds usage history (then
+  Start, Build, Scale). Check Console → **Rate limits** for your current numbers, and use **Request tier increase** there
+  if you need more before a big day. Each tier also has a monthly spend cap (Start: $500).
+- **Money:** prepaid credits are what the calls are paid from. Set a monthly **spend limit** (Console → Spend limits) so a
+  mistake can never run up a bill. Settings → AI engine in the app shows this month's AI cost.
 - The app adapts to whatever your limit is: when Claude says "busy", it sends fewer requests at once and the sheets wait
   in the queue (they don't fail and don't lose their tries). A low tier only means marking takes longer.
 

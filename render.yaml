@@ -16,7 +16,8 @@ services:
       - key: ALLOW_SIGNUP
         value: "true"
       # Sheets marked at the same time, and Claude requests at once on the shared platform key / an institute's own
-      # key. Raise AI_CONCURRENCY as your Anthropic rate-limit tier goes up (Tier 1 allows little; Tier 3-4 is plenty).
+      # key. New Anthropic accounts can start on a lower "Evaluation" tier; limits rise on their own with usage history
+      # (Console → Rate limits). The app slows down to fit whatever the limit is.
       - key: EVAL_CONCURRENCY
         value: "16"
       - key: AI_CONCURRENCY

@@ -205,7 +205,7 @@ Run `npm audit --omit=dev` before each release.
 | `SEED_DEMO` | `true` (Docker) | Creates the public demo institute on first start |
 | `DEMO_RESEED` | empty | `true` replaces an existing demo institute with the current one on start (set once, then remove) |
 | `EVAL_CONCURRENCY` | `16` | Answer sheets marked in parallel. Institutes take turns, so one school's big batch never holds up another's |
-| `AI_CONCURRENCY` | `20` | Most Claude requests at once on the platform key. The app also learns your Anthropic rate limit: each "busy" answer lowers the number for a while. Raise it as your Anthropic tier goes up |
+| `AI_CONCURRENCY` | `20` | Most Claude requests at once on the platform key. The app also learns your Anthropic rate limit: each "busy" answer lowers the number for a while. Raise it if your Anthropic rate limits are higher (Console → Rate limits) |
 | `AI_CONCURRENCY_OWN_KEY` | `4` | The same, for each institute's own key |
 | `AI_BUSY_PAUSE_MS` | `20000` | Pause on a key after Claude stays busy through all retries |
 | `JOB_BUSY_GIVE_UP_HOURS` | `6` | While Claude is busy, sheets wait in the queue (without using up their 3 tries) for up to this long |
