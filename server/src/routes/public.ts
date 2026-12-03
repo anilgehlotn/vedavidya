@@ -182,5 +182,5 @@ publicRoutes.get("/public/report/:token/pdf", (req, res, next) => { (async () =>
   const r = loadTestReport(row.test_id, row.org_id);
   const s = r?.results.find((x) => x.attemptId === row.id);
   if (!r || !s) return res.status(404).json({ error: "This report is not available" });
-  await withStudentReport(r, row.id, (doc) => sendPdfFully(res, doc, pdfName(r.test.title, s.name)));
+  await withStudentReport(r, row.id, (doc) => sendPdfFully(res, doc, pdfName("Veda Vidya Report Card", r.test.title, s.name)));
 })().catch(next); });

@@ -41,15 +41,15 @@ registerJob<{ send_id: string }>("send_report", {
     const lines = [
       `${s.recipient === "parent" ? `${st.name}'s` : "Your"} result for "${r.test.title}"${r.test.subject ? ` (${r.test.subject})` : ""} at ${r.org}:`,
       `Score: ${st.score} / ${st.max} (${Math.round(st.pct)}%) · Class rank ${st.rank} of ${r.results.length} · Class average ${Math.round(r.classAvg)}%`,
-      "The report card is attached as a PDF. It shows marks for every question, the topics to revise and what to practise next.",
+      "The Veda Vidya Report Card is attached as a PDF. It shows marks for every question, the topics to revise and what to practise next.",
     ];
     const html = `<div style="font-family:Arial,sans-serif;font-size:15px;color:#17171c;line-height:1.5">
       <p>${escapeHtml(greet)}</p>${lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("")}
       ${link ? `<p><a href="${escapeHtml(link)}" style="color:#e4522f;font-weight:bold">View the full report online</a></p>` : ""}
       <p style="color:#8b8b96;font-size:13px">Sent by ${escapeHtml(r.org)} using Veda Vidya. Reply to this email to contact the institute.</p></div>`;
     const text = [greet, "", ...lines, ...(link ? ["", `View online: ${link}`] : []), "", `Sent by ${r.org} using Veda Vidya.`].join("\n");
-    const id = await sendEmail({ to: s.to_address, subject: `${r.test.title}: ${st.name}'s report card`, html, text, replyTo: staffReply,
-      attachments: [{ filename: pdfName(r.test.title, st.roll ? `Roll_${st.roll}` : null, st.name), content: pdf }] });
+    const id = await sendEmail({ to: s.to_address, subject: `Veda Vidya Report Card: ${st.name} · ${r.test.title}`, html, text, replyTo: staffReply,
+      attachments: [{ filename: pdfName("Veda Vidya Report Card", r.test.title, st.roll ? `Roll_${st.roll}` : null, st.name), content: pdf }] });
     run("UPDATE report_sends SET status = 'sent', provider_id = ?, error = NULL, sent_at = CURRENT_TIMESTAMP WHERE id = ?", id, send_id);
   },
   onRetry: ({ send_id }, msg) => run("UPDATE report_sends SET error = ? WHERE id = ?", `Retrying: ${msg}`, send_id),

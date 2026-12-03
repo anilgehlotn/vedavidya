@@ -283,7 +283,7 @@ const mainReasons = (lost: Record<string, number>) => {
 };
 
 function drawStudent(doc: Doc, r: TestReport, s: StudentResult) {
-  banner(doc, r.org, "Student report", r.test.title, metaLine(r));
+  banner(doc, r.org, "Veda Vidya Report Card", r.test.title, metaLine(r));
   txt(doc, s.name, { font: "B", size: 17 });
   txt(doc, [s.roll ? `Roll no. ${s.roll}` : null, s.batch].filter(Boolean).join("  ·  "), { size: 9, color: C.ink2 });
   doc.y += 8;
@@ -468,7 +468,7 @@ export function studentReportPdf(r: TestReport, attemptIds: string[], sheets?: M
     const pages = sheets?.get(s.attemptId);
     if (pages?.some(Boolean)) drawSheet(doc, r, s, pages);
   });
-  footers(doc, `${r.org} · ${r.test.title} · Student report · Marked with Veda Vidya`);
+  footers(doc, `${r.org} · ${r.test.title} · Veda Vidya Report Card`);
   return doc;
 }
 

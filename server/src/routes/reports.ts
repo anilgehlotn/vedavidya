@@ -37,7 +37,7 @@ reportRoutes.get("/attempts/:id/report.pdf", wrap(async (req, res) => {
   const r = loadTestReport(a.test_id, u.org_id)!;
   const s = r.results.find((x) => x.attemptId === a.id);
   if (!s) return res.status(400).json({ error: "This answer sheet hasn't been marked yet" });
-  await withStudentReport(r, a.id, (doc) => sendPdfFully(res, doc, pdfName(r.test.title, s.roll ? `Roll_${s.roll}` : null, s.name)));
+  await withStudentReport(r, a.id, (doc) => sendPdfFully(res, doc, pdfName("Veda Vidya Report Card", r.test.title, s.roll ? `Roll_${s.roll}` : null, s.name)));
 }));
 
 /** Every marked student's report card in one PDF (one student per section), for printing or sharing. */
