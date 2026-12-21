@@ -18,7 +18,7 @@ const fmt = (n: number) => (Math.round(n * 100) / 100).toLocaleString("en-IN");
 interface Status { uptime_min: number; memory_mb: number; disk: { free_gb: number; total_gb: number } | null; oldest_queued: string | null; platform_key: boolean;
   sheets: { waiting: number; marked_today: number; failed_today: number }; queue: { type: string; status: string; n: number }[];
   failed: { type: string; last_error: string | null; n: number }[]; ai: { key: string; running: number; waiting: number; limit: number; paused: boolean }[];
-  running: { id: string; type: string; org: string | null; stage: string | null; started_at: string; attempts: number }[]; errors_24h: number }
+  running: { id: string; type: string; org: string | null; stage: string | null; started_at: string; attempts: number }[]; errors_24h: number; storage_persistent: boolean }
 const JOB: Record<string, string> = { mark_attempt: "Marking sheets", process_document: "Reading uploads", import_paper: "Reading papers", generate_paper: "Writing papers",
   identify_pages: "Matching pages to students", build_practice: "Fix-it practice", reteach_brief: "Re-teach briefs", tag_subtopics: "Tagging topics", question_assist: "Question help", send_report: "Report emails" };
 const minutesAgo = (s: string) => Math.max(0, Math.round((Date.now() - Date.parse(s.replace(" ", "T") + "Z")) / 60000));
@@ -41,6 +41,8 @@ function SystemStatus() {
         <div><div className="small muted">Server memory</div><b style={{ fontSize: 22 }}>{d.memory_mb} MB</b></div>
         <div><div className="small muted">Disk free</div><b style={{ fontSize: 22, color: lowDisk ? "var(--red)" : undefined }}>{d.disk ? `${d.disk.free_gb} GB` : "–"}</b>{d.disk && <div className="small muted">of {d.disk.total_gb} GB</div>}</div>
       </div>
+      {!d.storage_persistent && <div className="error-box"><b>Data is not on a persistent disk.</b> Every update or restart of the server erases all institutes, students, tests and uploads.
+        In Render: your service → Disks → Add disk, mount path <b>/data</b>. Do this before any school uses the app.</div>}
       {lowDisk && <div className="error-box">Disk space is running low. Increase the disk size in Render (Disks) before uploads start failing.</div>}
       <div className="small">
         {busy.length ? busy.map((q) => <span key={q.type + q.status} className="badge" style={{ marginRight: 6 }}>{JOB[q.type] ?? q.type}: {q.n} {q.status === "processing" ? "running" : "waiting"}</span>) : <span className="muted">Nothing in the queue.</span>}

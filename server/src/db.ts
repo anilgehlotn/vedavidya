@@ -6,6 +6,11 @@ import crypto from "node:crypto";
 
 export const DATA_DIR = process.env.DATA_DIR ?? path.resolve("data");
 export const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
+/** Is the data on its own disk (a Render persistent disk) or inside the container, where every deploy or restart
+ *  starts again from an empty database? In production a data folder on the same device as "/" means the latter. */
+export const STORAGE_PERSISTENT = (() => {
+  try { return fs.statSync(DATA_DIR).dev !== fs.statSync("/").dev; } catch { return false; }
+})();
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 export const db = new DatabaseSync(path.join(DATA_DIR, "vedavidya.db"));

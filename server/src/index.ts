@@ -20,7 +20,7 @@ import { sendReportRoutes } from "./routes/sendreports.js";
 import { uploadRoutes, cleanStaleUploads } from "./routes/uploads.js";
 import { adminRoutes } from "./routes/admin.js";
 import { startJobs } from "./lib/jobs.js";
-import { one } from "./db.js";
+import { one, STORAGE_PERSISTENT, DATA_DIR } from "./db.js";
 import { scheduleBackups } from "./lib/backup.js";
 import { FileProblem } from "./lib/files.js";
 import { CreditError } from "./lib/credits.js";
@@ -72,7 +72,8 @@ app.use(express.json({ limit: "2mb" }));
 
 // Render's health check: the server answers and the database can be read.
 app.get("/api/health", (_req, res) => {
-  try { one("SELECT 1"); res.json({ ok: true }); } catch { res.status(503).json({ ok: false }); }
+  // storage: "persistent" when the data is on its own disk; "temporary" means every deploy erases it.
+  try { one("SELECT 1"); res.json({ ok: true, storage: STORAGE_PERSISTENT ? "persistent" : "temporary" }); } catch { res.status(503).json({ ok: false }); }
 });
 // Crash reports from the browser (the app's error screen and unhandled errors), so a problem on a teacher's phone can
 // be found on the Platform page. Rate-limited; sizes capped; never fails.
@@ -131,6 +132,7 @@ setInterval(cleanStaleUploads, 3600_000).unref();
 
 // Last-resort safety nets: an unexpected async error is recorded instead of taking the whole server down. A synchronous
 // crash outside any request is recorded too; the process then exits so Render restarts it in a clean state.
+if (PROD && !STORAGE_PERSISTENT) log.error("storage.temporary", { data_dir: DATA_DIR, message: "DATA IS NOT ON A PERSISTENT DISK: every deploy or restart erases all accounts, tests and uploads. On Render: add a Disk mounted at " + DATA_DIR + "." });
 process.on("unhandledRejection", (err) => { recordError({ source: "process", code: "UNHANDLED_REJECTION", message: String((err as Error)?.message ?? err), error: err }); });
 process.on("uncaughtException", (err) => { recordError({ source: "process", code: "UNCAUGHT_EXCEPTION", message: err.message, error: err }); setTimeout(() => process.exit(1), 200).unref(); });
 pruneErrors();
