@@ -215,6 +215,8 @@ export async function verifyKey(apiKey: string): Promise<{ ok: true; model: stri
     try { const m = await c.models.retrieve(id); names.push((m as any).display_name ?? id); }
     catch (e) {
       if (e instanceof Anthropic.NotFoundError) return { ok: false, error: `The key works, but this account can't use ${id}.` };
+      // While saving a key, say what to do about it here (not "check it in Settings", where the person already is).
+      if (e instanceof Anthropic.AuthenticationError) return { ok: false, error: "Anthropic didn't accept this key. Copy the whole key again (it starts with sk-ant- and is shown in full only once, when you create it), check it hasn't been deleted or disabled, or create a new key at platform.claude.com → API keys." };
       return { ok: false, error: describeError(e) };
     }
   }

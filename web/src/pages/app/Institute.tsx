@@ -353,9 +353,9 @@ function AiEngineCard({ isAdmin }: { isAdmin: boolean }) {
   const s = st.data;
   const keyForm = s && isAdmin && (
     <>
-      <p className="small muted" style={{ margin: 0 }}>Paste a key from console.anthropic.com → API Keys. It is checked (it needs access to Claude Opus, Sonnet and Haiku), then stored encrypted and never shown again. With your own key, AI usage is billed to your Anthropic account and no credits are used.</p>
+      <p className="small muted" style={{ margin: 0 }}>Paste a key from platform.claude.com → API keys (the Claude Console). It is checked (it needs access to Claude Opus, Sonnet and Haiku), then stored encrypted and never shown again. With your own key, AI usage is billed to your Anthropic account and no credits are used.</p>
       <form className="row wrap" onSubmit={(e) => { e.preventDefault(); act("save"); }}>
-        <input className="input grow" type="password" autoComplete="off" spellCheck={false} aria-label="Claude API key" placeholder={s.own_key ? "Paste a new key to replace the current one" : "sk-ant-..."} value={key} onChange={(e) => setKey(e.target.value)} style={{ minWidth: 220 }} />
+        <input className="input grow" type="password" name="claude-api-key" autoComplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" spellCheck={false} aria-label="Claude API key" placeholder={s.own_key ? "Paste a new key to replace the current one" : "sk-ant-..."} value={key} onChange={(e) => setKey(e.target.value)} style={{ minWidth: 220 }} />
         <button className="btn btn-primary" disabled={!key.trim() || !!busy}>{busy === "save" ? "Checking…" : "Save key"}</button>
       </form>
       {s.own_key && (
