@@ -218,6 +218,7 @@ Run `npm audit --omit=dev` before each release.
 | `PORT` | `4000` | API port |
 | `DATA_DIR` | `server/data` | Database and uploaded sheets |
 | `SUPER_ADMIN_EMAILS` | empty | Comma-separated emails of platform owners (Platform page: credits, prices, live system status, backups). Use emails that already have an account: sign-up doesn't verify email, so an unclaimed address could be taken by someone else (the server log warns about this) |
+| `CLOUD_ENDPOINT` / `CLOUD_BUCKET` / `CLOUD_KEY_ID` / `CLOUD_SECRET_KEY` | empty | Keeps all data in S3-compatible storage (Backblaze B2, Cloudflare R2...), for a server without a disk such as Render Free. All four or none. The database is saved within about 10 s of a change (`CLOUD_SAVE_SECONDS`) and brought back at start (`npm run restore`, part of the Docker image); files are saved as they are uploaded. If the saved copy can't be read, the server refuses to start rather than start empty. `CLOUD_REGION` is only needed if it isn't in the endpoint |
 | `BACKUP_DIR` / `BACKUP_KEEP` | `DATA_DIR/backups` / `14` | Where daily database backups go, and how many are kept |
 | `RENDER_CONCURRENCY` | `1` | Uploads turned into page images in parallel (CPU and memory heavy) |
 | `JOB_BACKOFF_SCALE` | `1` | Multiplies retry waits (tests use a small value) |

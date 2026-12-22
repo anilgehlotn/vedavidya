@@ -22,6 +22,8 @@ import { adminRoutes } from "./routes/admin.js";
 import { startJobs } from "./lib/jobs.js";
 import { one, STORAGE_PERSISTENT, DATA_DIR } from "./db.js";
 import { scheduleBackups } from "./lib/backup.js";
+import { CLOUD, CLOUD_PROBLEM } from "./lib/cloud.js";
+import { cloudReady, finalSave, takeOver } from "./lib/cloudsync.js";
 import { FileProblem } from "./lib/files.js";
 import { CreditError } from "./lib/credits.js";
 import { log, newRequestId, pruneErrors, recordError } from "./lib/log.js";
@@ -31,6 +33,11 @@ const PROD = process.env.NODE_ENV === "production";
 // Image work (photos, PDF pages): keep libvips' memory small and one thread per image, so many at once fit in RAM.
 sharp.cache({ memory: 24, files: 0, items: 40 });
 sharp.concurrency(1);
+if (CLOUD_PROBLEM || !cloudReady()) {
+  // Never save an unchecked database over the good copy (start with "npm run restore" first, as the Docker image does).
+  console.error(CLOUD_PROBLEM ?? "Cloud storage is set up but the saved database wasn't restored first. Run: npm run restore");
+  process.exit(1);
+}
 const app = express();
 app.disable("x-powered-by");
 // Every request gets an ID (or keeps a sane one from the proxy): sent back as X-Request-Id and in every error, so one
@@ -49,6 +56,15 @@ app.use((req, res, next) => {
   });
   next();
 });
+// With cloud storage, this server starts saving (and marking) once visitors reach it, not while Render is still checking
+// it and the previous one is in charge; after 3 minutes it does so anyway.
+if (CLOUD) {
+  let claimed = false;
+  const claim = () => { if (claimed) return; claimed = true; takeOver().then(startWork, (e) => { claimed = false; log.error("cloud.takeover_failed", { message: (e as Error).message }); }); };
+  app.use((req, _res, next) => { if (req.path !== "/api/health" && !/^(Render|Go-http)/i.test(String(req.headers["user-agent"] ?? ""))) claim(); next(); });
+  setTimeout(claim, Number(process.env.CLOUD_CLAIM_MS ?? 180_000)).unref();
+  setInterval(() => { if (!claimed) claim(); }, 200_000).unref();
+}
 app.set("trust proxy", 1); // behind Render's proxy: use the real client IP for rate limits
 
 // The site and API share one origin in production, so cross-origin access is only needed in development.
@@ -72,8 +88,8 @@ app.use(express.json({ limit: "2mb" }));
 
 // Render's health check: the server answers and the database can be read.
 app.get("/api/health", (_req, res) => {
-  // storage: "persistent" when the data is on its own disk; "temporary" means every deploy erases it.
-  try { one("SELECT 1"); res.json({ ok: true, storage: STORAGE_PERSISTENT ? "persistent" : "temporary" }); } catch { res.status(503).json({ ok: false }); }
+  // storage: "persistent" when the data is on its own disk, "cloud" when a copy is kept in cloud storage; "temporary" means every deploy erases it.
+  try { one("SELECT 1"); res.json({ ok: true, storage: STORAGE_PERSISTENT ? "persistent" : CLOUD ? "cloud" : "temporary" }); } catch { res.status(503).json({ ok: false }); }
 });
 // Crash reports from the browser (the app's error screen and unhandled errors), so a problem on a teacher's phone can
 // be found on the Platform page. Rate-limited; sizes capped; never fails.
@@ -122,17 +138,15 @@ if (fs.existsSync(webDist)) {
   app.get(/^(?!\/api).*/, (_req, res) => res.sendFile(path.join(webDist, "index.html")));
 }
 
-recoverPaperJobs();
-recoverEvaluations();
-recoverPractice();
-startJobs();
+const startWork = () => { recoverPaperJobs(); recoverEvaluations(); recoverPractice(); startJobs(); };
+if (!CLOUD) startWork();
 scheduleBackups();
 cleanStaleUploads();
 setInterval(cleanStaleUploads, 3600_000).unref();
 
 // Last-resort safety nets: an unexpected async error is recorded instead of taking the whole server down. A synchronous
 // crash outside any request is recorded too; the process then exits so Render restarts it in a clean state.
-if (PROD && !STORAGE_PERSISTENT) log.error("storage.temporary", { data_dir: DATA_DIR, message: "DATA IS NOT ON A PERSISTENT DISK: every deploy or restart erases all accounts, tests and uploads. On Render: add a Disk mounted at " + DATA_DIR + "." });
+if (PROD && !STORAGE_PERSISTENT && !CLOUD) log.error("storage.temporary", { data_dir: DATA_DIR, message: "DATA IS NOT ON A PERSISTENT DISK: every deploy or restart erases all accounts, tests and uploads. On Render: add a Disk mounted at " + DATA_DIR + "." });
 process.on("unhandledRejection", (err) => { recordError({ source: "process", code: "UNHANDLED_REJECTION", message: String((err as Error)?.message ?? err), error: err }); });
 process.on("uncaughtException", (err) => { recordError({ source: "process", code: "UNCAUGHT_EXCEPTION", message: err.message, error: err }); setTimeout(() => process.exit(1), 200).unref(); });
 pruneErrors();
@@ -150,6 +164,9 @@ let stopping = false;
 for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => {
   if (stopping) return; stopping = true;
   console.log(`${sig}: finishing open requests, then stopping`);
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 20_000).unref();
+  const done = () => void finalSave().finally(() => process.exit(0)); // the last changes reach cloud storage first
+  server.close(done);
+  server.closeIdleConnections();
+  setTimeout(done, 8_000).unref();
+  setTimeout(() => process.exit(0), 25_000).unref();
 });

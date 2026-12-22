@@ -29,6 +29,7 @@ export const ERROR_CODES: Record<string, string> = {
   JOB_TIMEOUT: "The job ran longer than its time limit and was stopped. It is retried automatically.",
   NO_CREDITS: "The institute has no credits left. Add credits on the Platform page.",
   FILE_PROBLEM: "An uploaded file couldn't be used (wrong type, damaged, password-protected or too large).",
+  CLOUD_SAVE_FAILED: "The data couldn't be saved to cloud storage. Check the CLOUD_ settings on Render and the storage account; new data is at risk until this is fixed.",
   INTERNAL: "A bug or an unexpected failure. The detail (stack) is in the error log under the error ID.",
   UNHANDLED_REJECTION: "A background task failed without being handled. This is a bug: see the detail.",
   UNCAUGHT_EXCEPTION: "The server crashed and restarted. This is a bug: see the detail.",

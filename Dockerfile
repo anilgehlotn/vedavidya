@@ -12,5 +12,7 @@ RUN npm run build
 # More worker threads for password checks, image work and file reads, so a whole school signing in doesn't queue them.
 ENV NODE_ENV=production DATA_DIR=/data PORT=4000 SEED_DEMO=true UV_THREADPOOL_SIZE=8
 EXPOSE 4000
+# Brings the saved data back from cloud storage (when set up; see README) and stops if that fails.
+# "exec" lets the server itself receive Render's stop signal, so its last changes are saved before it goes.
 # Seeds the demo institute on first start (skipped if it already exists), then starts the server.
-CMD ["sh", "-c", "if [ \"$SEED_DEMO\" = \"true\" ]; then npm run seed; fi; npm start"]
+CMD ["sh", "-c", "npm run restore -w server || exit 1; if [ \"$SEED_DEMO\" = \"true\" ]; then npm run seed; fi; cd server && exec node --no-warnings --import tsx src/index.ts"]

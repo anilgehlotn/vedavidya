@@ -6,6 +6,8 @@ import { balance, grant, platformMonthlyFree, prices, setPlatformSettings, DEFAU
 import { PLATFORM_KEY, aiGateStats } from "../ai/claude.js";
 import fs from "node:fs";
 import { DATA_DIR, STORAGE_PERSISTENT } from "../db.js";
+import { CLOUD } from "../lib/cloud.js";
+import { cloudStatus } from "../lib/cloudsync.js";
 import { listBackups, runBackup } from "../lib/backup.js";
 import { jobCounts } from "../lib/jobs.js";
 import { ERROR_CODES } from "../lib/errors.js";
@@ -52,7 +54,7 @@ adminRoutes.get("/admin/status", superAdmin, (_req, res) => {
      WHERE j.status = 'processing' ORDER BY j.started_at LIMIT 30`);
   const errors_24h = one<{ n: number }>("SELECT count(*) n FROM error_log WHERE at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day')")!.n;
   res.json({ uptime_min: Math.round(process.uptime() / 60), memory_mb: Math.round(m.rss / 1048576), disk, sheets, oldest_queued: oldest,
-    queue: q, failed, running, errors_24h, ai: aiGateStats(), platform_key: Boolean(PLATFORM_KEY), storage_persistent: STORAGE_PERSISTENT });
+    queue: q, failed, running, errors_24h, ai: aiGateStats(), platform_key: Boolean(PLATFORM_KEY), storage_persistent: STORAGE_PERSISTENT || CLOUD, cloud: CLOUD ? cloudStatus : null });
 });
 
 // ---- Error log: every server error and failed job, by error ID ("ref E-7F3K2Q" on screen) ----

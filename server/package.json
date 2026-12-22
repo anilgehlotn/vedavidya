@@ -5,11 +5,13 @@
   "scripts": {
     "dev": "tsx watch --no-warnings src/index.ts",
     "start": "NODE_ENV=production tsx --no-warnings src/index.ts",
+    "restore": "tsx --no-warnings src/restore.ts",
     "seed": "tsx --no-warnings src/seed.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.13.0",
+    "aws4fetch": "^1.0.20",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "express": "^4.21.2",

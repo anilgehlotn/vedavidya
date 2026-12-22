@@ -16,6 +16,19 @@ Everything below is done in the Render dashboard, the Anthropic Console and the 
   - `RESEND_API_KEY` and `REPORTS_FROM` for emailing report cards (optional on day one: WhatsApp links work without it).
 - After saving, Render redeploys. Open **Platform** in the app: the System status card should show the platform key as set.
 
+### Trying it on Render's Free plan
+
+Free servers lose all files when they sleep (15 minutes without visitors), restart or are updated. To keep data, use a free
+storage account such as Backblaze B2:
+
+1. Create an account, then a **private** bucket. Note its **endpoint** (like `s3.us-west-004.backblazeb2.com`).
+2. Create an **application key** for that bucket with read and write access (not the master key). Copy both parts.
+3. In Render → Environment add `CLOUD_ENDPOINT`, `CLOUD_BUCKET`, `CLOUD_KEY_ID`, `CLOUD_SECRET_KEY`, and save.
+4. Open `/api/health` on the site: it should say `"storage":"cloud"`.
+
+Keep `JWT_SECRET` unchanged, or saved Claude keys can't be read. Changes made in the last ~10 seconds before a crash, or while
+an update is switching servers, can be lost, and marking pauses while the server sleeps. A paid plan with a disk has neither limit.
+
 ## 2. Anthropic (Console → Settings → Limits)
 
 - Your account's **rate-limit tier** decides how fast big batches are marked. New accounts can start on an

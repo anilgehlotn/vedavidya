@@ -1,12 +1,12 @@
-// All file storage goes through this module. Today files live on the server's disk (DATA_DIR/uploads);
-// a Cloudflare R2 / S3 implementation of the same interface can replace LocalDiskStorage without
-// changing any other code. Keys are relative paths like "docs/doc_1/p-0001.jpg".
+// All file storage goes through this module. Files live on the server's disk (DATA_DIR/uploads); with cloud storage
+// set up (lib/cloud.ts) every file is also kept there, and fetched back when this server doesn't have it. Keys are relative paths like "docs/doc_1/p-0001.jpg".
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Response } from "express";
 import { UPLOAD_DIR } from "../db.js";
+import { CLOUD, cloudDelete, cloudGet, cloudPut, cloudSize } from "./cloud.js";
 
 export interface Storage {
   /** Store a file under `key`, from a local path (moved) or a buffer. */
@@ -32,7 +32,7 @@ const TYPES: Record<string, string> = { ".jpg": "image/jpeg", ".jpeg": "image/jp
 
 export class LocalDiskStorage implements Storage {
   constructor(private root: string) { fs.mkdirSync(root, { recursive: true }); }
-  private full(key: string) { assertKey(key); return path.join(this.root, key); }
+  protected full(key: string) { assertKey(key); return path.join(this.root, key); }
   async put(key: string, from: string | Buffer) {
     const dest = this.full(key);
     await fsp.mkdir(path.dirname(dest), { recursive: true });
@@ -59,7 +59,44 @@ export class LocalDiskStorage implements Storage {
   }
 }
 
-export const storage: Storage = new LocalDiskStorage(UPLOAD_DIR);
+/** The server's disk as a fast cache, with every file kept in cloud storage under files/<key>. */
+class CloudBackedStorage extends LocalDiskStorage {
+  private fetching = new Map<string, Promise<boolean>>();
+  /** An upload counts as saved only once the cloud has it. */
+  async put(key: string, from: string | Buffer) {
+    await super.put(key, from);
+    try { await cloudPut(`files/${key}`, await fs.openAsBlob(this.full(key))); }
+    catch (e) { await super.remove([key]); throw e; }
+  }
+  /** Makes sure the file is on this server's disk; false if it doesn't exist anywhere. */
+  private local(key: string): Promise<boolean> {
+    const f = this.full(key);
+    if (fs.existsSync(f)) return Promise.resolve(true);
+    let p = this.fetching.get(key);
+    if (!p) {
+      p = (async () => { const b = await cloudGet(`files/${key}`); if (!b) return false; const tmp = `${f}.${Math.random().toString(36).slice(2)}`;
+        await fsp.mkdir(path.dirname(f), { recursive: true }); await fsp.writeFile(tmp, b); await fsp.rename(tmp, f); return true; })().finally(() => this.fetching.delete(key));
+      this.fetching.set(key, p);
+    }
+    return p;
+  }
+  async read(key: string) { await this.local(key); return super.read(key); }
+  async exists(key: string) { return (await super.exists(key)) || (await cloudSize(`files/${key}`)) !== null; }
+  async size(key: string) { return (await super.size(key)) ?? cloudSize(`files/${key}`); }
+  async remove(keys: string[]) {
+    await super.remove(keys);
+    const left = keys.filter((k) => KEY.test(k));
+    await Promise.all(Array.from({ length: 6 }, async () => { for (let k = left.pop(); k; k = left.pop()) await cloudDelete(`files/${k}`).catch((e) => console.error(e.message)); }));
+  }
+  async withLocalFile<T>(key: string, fn: (p: string) => Promise<T>) { await this.local(key); return super.withLocalFile(key, fn); }
+  send(res: Response, key: string, opts?: { contentType?: string; maxAge?: number }) {
+    let ready: Promise<boolean>;
+    try { ready = this.local(key); } catch { res.status(404).end(); return; }
+    ready.then(() => super.send(res, key, opts), (e) => { console.error(e.message); if (!res.headersSent) res.status(503).json({ error: "This file couldn't be loaded right now. Please try again." }); });
+  }
+}
+
+export const storage: Storage = CLOUD ? new CloudBackedStorage(UPLOAD_DIR) : new LocalDiskStorage(UPLOAD_DIR);
 
 /** A fresh private temp directory for processing (deleted by the caller with `cleanTemp`). */
 export const makeTemp = () => fsp.mkdtemp(path.join(os.tmpdir(), "vv-"));
