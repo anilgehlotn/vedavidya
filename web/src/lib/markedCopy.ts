@@ -12,6 +12,8 @@ export interface MarkedSheet {
   pages: (Blob | null)[];
   layout: PageMarks[];
   total: { score: number; max: number };
+  /** The one-page report (marks, weak topics, what to practise) to put before the sheet. */
+  summary?: Blob | null;
   /** Small grey label at the top of each page, e.g. "Roll 7 · Aarav Mehta" (for a whole-class file). */
   label?: string;
 }
@@ -94,7 +96,8 @@ export async function markedCopyPdf(sheets: MarkedSheet[], title: string): Promi
   const doc = await PDFDocument.create();
   doc.setTitle(title);
   let pagesAdded = 0;
-  for (const { pages, layout, total, label } of sheets) {
+  for (const { pages, layout, total, label, summary } of sheets) {
+    if (summary) for (const p of await doc.copyPages(await PDFDocument.load(await summary.arrayBuffer()), [0])) doc.addPage(p);
     let first = true;
     for (const [i, blob] of pages.entries()) {
       if (!blob) continue;

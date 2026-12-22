@@ -282,52 +282,50 @@ const mainReasons = (lost: Record<string, number>) => {
     .map(([k, v]) => `${(MISTAKES[k] ?? MISTAKES.unclassified).label} (${Math.round((v / total) * 100)}%)`);
 };
 
+/** What to practise for a weak topic, from the main reason marks were lost on it. */
+const PRACTISE: Record<string, string> = {
+  concept: "read this part of the chapter again, then solve 5 questions on it.",
+  careless: "solve 5 questions slowly, checking units, signs and calculation at the end of each.",
+  incomplete: "solve 5 questions writing every step, from the formula to the final answer.",
+  presentation: "write out 3 full answers with formula, labelled diagram and a clear last line.",
+  not_attempted: "learn the basics of this topic first, then try 5 easy questions without notes.",
+  unclassified: "solve 5 questions on it and check them against the solutions.",
+};
+
+/** Page 1 of a student's report, always exactly one page: marks, weak topics and what to practise. Question-by-question
+ *  feedback isn't repeated here: the corrected answer sheet that follows shows it where it happened. */
 function drawStudent(doc: Doc, r: TestReport, s: StudentResult) {
   banner(doc, r.org, "Veda Vidya Report Card", r.test.title, metaLine(r));
-  txt(doc, s.name, { font: "B", size: 17 });
+  txt(doc, clean(s.name, 60), { font: "B", size: 17 });
   txt(doc, [s.roll ? `Roll no. ${s.roll}` : null, s.batch].filter(Boolean).join("  ·  "), { size: 9, color: C.ink2 });
   doc.y += 8;
-  tiles(doc, [["Score", `${s.score} / ${s.max}`], ["Percentage", `${s.pct}%`], ["Class average", `${r.classAvg}%`], ["Rank", `${s.rank} of ${r.results.length}`]]);
+  tiles(doc, [["Marks scored", `${s.score} / ${s.max}`], ["Percentage", `${s.pct}%`], ["Class average", `${r.classAvg}%`], ["Rank", `${s.rank} of ${r.results.length}`]]);
+  const answered = s.questions.filter((q) => q.attempted).length, left = s.questions.filter((q) => !q.attempted).reduce((t, q) => t + q.max, 0);
+  txt(doc, `Answered ${answered} of ${s.questions.length} questions${left ? `  ·  ${round1(left)} marks not attempted` : ""}`, { size: 9, color: C.ink2 });
 
-  // 1. Topics
-  const sorted = [...s.topics].sort((a, b) => a.pct - b.pct);
-  const focus = sorted.filter((t) => t.pct < STRONG);
+  const sorted = [...s.topics].sort((a, b) => a.pct - b.pct || b.max - a.max);
+  const weak = sorted.filter((t) => t.pct < STRONG);
   const strong = [...sorted].reverse().filter((t) => t.pct >= STRONG);
-  heading(doc, "Topics to focus on", `Exact sub-topics where you scored below ${STRONG}%. Weakest first.`);
-  if (focus.length) {
-    table(doc, [{ label: "Chapter", width: 110 }, { label: "Exact sub-topic", width: 165 }, { label: "Marks", width: 50, align: "right" }, { label: "Your score", width: 130 }, { label: "Class", width: W - 455, align: "right" }],
-      focus.map((t) => [{ text: t.chapter, color: C.ink2 }, { text: t.sub || "-", font: "B", color: t.pct < WEAK ? C.red : C.ink }, `${t.got} / ${t.max}`, { text: `${t.pct}%`, bar: { pct: t.pct, color: statusOf(t.pct).color } }, `${r.topicAvg.get(t.topic) ?? 0}%`]));
+  const short = (t: TopicScore) => ({ ...t, chapter: clean(t.chapter, 40), sub: clean(t.sub, 60) });
+  const TOPICS = 6; // with 4 things to practise, this always fits one page
+  heading(doc, "Weak topics", "Weakest first");
+  if (weak.length) {
+    table(doc, [{ label: "Chapter", width: 110 }, { label: "Topic", width: 165 }, { label: "Marks", width: 50, align: "right" }, { label: "Score", width: 130 }, { label: "Class", width: W - 455, align: "right" }],
+      weak.slice(0, TOPICS).map(short).map((t) => [{ text: t.chapter, color: C.ink2 }, { text: t.sub || "-", font: "B", color: t.pct < WEAK ? C.red : C.ink }, `${t.got} / ${t.max}`, { text: `${t.pct}%`, bar: { pct: t.pct, color: statusOf(t.pct).color } }, `${r.topicAvg.get(t.topic) ?? 0}%`]));
+    if (weak.length > TOPICS) txt(doc, `and ${weak.length - TOPICS} more topic${weak.length - TOPICS > 1 ? "s" : ""} below ${STRONG}%`, { size: 8.5, color: C.muted });
   } else txt(doc, "No weak topics in this test. Well done!", { color: C.green });
-  if (strong.length) { doc.y += 2; txt(doc, `Good at:  ${topicLine(strong)}`, { size: 9, color: C.green }); }
-  const reasons = mainReasons(s.lost);
-  if (reasons.length) { doc.y += 4; txt(doc, `Main reasons marks were lost:  ${reasons.join(",  ")}`, { size: 9, color: C.ink2 }); }
+  if (strong.length) { doc.y += 2; txt(doc, `Good at:  ${topicLine(strong.slice(0, 4).map(short))}`, { size: 9, color: C.green }); }
 
-  // 2. What went wrong, topic by topic
-  heading(doc, "What went wrong", "Each question where marks were lost, grouped by sub-topic");
-  const lostQs = s.questions.filter((q) => q.got < q.max);
-  if (!lostQs.length) txt(doc, "Full marks on every question.", { color: C.green });
-  for (const t of focus.concat(strong)) {
-    const qs = lostQs.filter((q) => q.topic === t.topic);
-    if (!qs.length) continue;
-    need(doc, 60);
-    doc.y += 4;
-    txt(doc, `${t.sub ? `${t.chapter}  ›  ${t.sub}` : t.chapter}  ·  ${t.pct}%`, { font: "B", size: 10, color: t.pct < WEAK ? C.red : t.pct < STRONG ? C.amber : C.ink });
-    doc.y += 2;
-    for (const q of qs) {
-      const why = q.mistake !== "none" ? (MISTAKES[q.mistake] ?? MISTAKES.unclassified).label : "";
-      const detail = [clean(q.mistake_note, 300), clean(q.feedback, 400)].filter(Boolean).filter((x, i, a) => a.indexOf(x) === i).join(" ");
-      const line = `Q${q.no}  (${round1(Math.max(0, q.got))}/${q.max})  ${why ? `${why}: ` : ""}${detail || (q.attempted ? "Lost step marks." : "Not attempted.")}`;
-      bullets(doc, [line], t.pct < WEAK ? C.red : C.amber, L + 8, W - 8);
-    }
-  }
-
-  // 3. Next steps
-  heading(doc, "What to do next");
-  const plan: string[] = focus.slice(0, 3).map((t) => t.sub ? `Revise "${t.sub}" (chapter ${t.chapter}): re-read that part of the chapter and solve 5 questions on it.` : `Revise ${t.chapter}: re-read the chapter and solve 5 questions on it.`);
+  heading(doc, "What to practise to improve");
+  const mainReason = (topic: string) => {
+    const by: Record<string, number> = {};
+    for (const q of s.questions) if (q.topic === topic && q.got < q.max) by[q.mistake] = (by[q.mistake] ?? 0) + q.max - Math.max(0, q.got);
+    return Object.entries(by).sort((a, b) => b[1] - a[1])[0]?.[0] ?? "unclassified";
+  };
+  const plan = weak.slice(0, 4).map((t) => `${clean(t.sub || t.chapter, 60)}: ${PRACTISE[mainReason(t.topic)] ?? PRACTISE.unclassified}`);
   const top = Object.entries(s.lost).sort((a, b) => b[1] - a[1])[0];
-  if (top && MISTAKES[top[0]]?.tip) plan.push(MISTAKES[top[0]].tip);
-  if (s.ev.overall_feedback) plan.push(`Teacher's note: ${clean(s.ev.overall_feedback, 400)}`);
-  plan.push("Do your Fix-it practice in the Veda Vidya app - it is made from your own mistakes.");
+  if (top && MISTAKES[top[0]]?.tip) plan.push(`In the next test: ${MISTAKES[top[0]].tip.charAt(0).toLowerCase()}${MISTAKES[top[0]].tip.slice(1)}`);
+  if (!plan.length) plan.push("Keep it up: try harder questions from the same chapters.");
   bullets(doc, plan.map((p, i) => `${i + 1}.  ${p}`), C.coral, L, W, false);
 }
 
@@ -453,10 +451,11 @@ function drawSheet(doc: Doc, r: TestReport, s: StudentResult, pages: (SheetPage 
  *  the server's memory; the others wait a moment. */
 export const pdfBuilds = new Semaphore(Math.max(1, Number(process.env.PDF_CONCURRENCY ?? 2)));
 
-/** One student's report card, with their corrected answer sheet at the end (photo uploads only). The caller must
+/** One student's report: the one-page summary, then their corrected answer sheet (photo uploads only; left out with
+ *  `sheet: false`, for the browser, which adds the pages itself). The caller must
  *  finish with the document (send or end it) inside `use`, so the build slot is held until it is done. */
-export function withStudentReport<T>(r: TestReport, attemptId: string, use: (doc: Doc) => Promise<T>): Promise<T> {
-  return pdfBuilds.run(async () => use(studentReportPdf(r, [attemptId], new Map([[attemptId, await loadSheetPages(attemptId)]]))));
+export function withStudentReport<T>(r: TestReport, attemptId: string, use: (doc: Doc) => Promise<T>, sheet = true): Promise<T> {
+  return pdfBuilds.run(async () => use(studentReportPdf(r, [attemptId], sheet ? new Map([[attemptId, await loadSheetPages(attemptId)]]) : undefined)));
 }
 
 export function studentReportPdf(r: TestReport, attemptIds: string[], sheets?: Map<string, (SheetPage | null)[]>): Doc {

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "vv-recheck-"));
-const { doubtfulQuestions, pagesFor, mergeSecondCheck } = await import("../server/src/routes/tests.js");
+const { doubtfulQuestions, fitSecondCheck, pagesFor, mergeSecondCheck } = await import("../server/src/routes/tests.js");
 let pass = 0, fail = 0;
 const ok = (c: unknown, m: string) => { if (c) pass++; else { fail++; console.log("  ✗", m); } };
 const q = (id: string, marks: number, type = "short") => ({ id, type, marks, negative_marks: 0, text: "", options: [], rubric: [], topic: "", solution: "" }) as any;
@@ -14,13 +14,20 @@ const ev = (...qs: any[]) => ({ questions: qs, strengths: [], gaps: [], overall_
 const filler = [q("pad", 30)], pad = e("pad", 30, 30); // keeps the total away from the pass mark
 const doubt = (qu: any, ans: any) => doubtfulQuestions(ev(ans, pad), [qu, ...filler]).includes(qu.id);
 
-ok(!doubt(q("a", 1, "mcq"), e("a", 1, 0, { confidence: "medium" })), "a 1-mark answer with slight doubt isn't checked twice");
+ok(doubt(q("a", 1, "mcq"), e("a", 1, 0, { confidence: "medium" })), "any doubt makes an answer a candidate for the second check");
 ok(!doubt(q("a", 3), e("a", 3, 1)), "a clearly read 3-mark answer isn't checked twice");
 ok(doubt(q("a", 1, "mcq"), e("a", 1, 0, { confidence: "low" })), "unclear handwriting is always checked");
 ok(doubt(q("a", 2), e("a", 2, 1, { confidence: "medium" })), "some doubt on a 2-mark answer is checked");
 ok(doubt(q("a", 5), e("a", 5, 3)), "partial marks on a long answer are checked");
 ok(doubt(q("a", 3), e("a", 3, 3, { steps: [{ step: "s", max_marks: 3, awarded: 1, comment: "" }] })), "marks that don't add up are checked");
-ok(doubtfulQuestions(ev(e("a", 2, 1), e("b", 1, 0), e("c", 3, 1)), [q("a", 2), q("b", 1), q("c", 3)]).join() === "a,c", "near the pass mark, lost marks on 2+ mark answers are checked");
+ok(doubtfulQuestions(ev(e("a", 2, 1), e("b", 1, 0), e("c", 3, 1)), [q("a", 2), q("b", 1), q("c", 3)]).join() === "a,b,c", "near the pass mark, every written answer that lost marks is a candidate");
+{
+  const qs = [q("m1", 1), q("m5", 5), q("low", 1)], x = ev(e("m1", 1, 0, { confidence: "medium" }), e("m5", 5, 2, { confidence: "medium" }), e("low", 1, 0, { confidence: "low" }));
+  const fit = (usd: number) => fitSecondCheck(x, ["m1", "m5", "low"], qs, ["1.jpg", "2.jpg", "3.jpg", "4.jpg"], usd);
+  ok(fit(1)?.ids.join() === "low,m5,m1", "order: unclear handwriting first, then the most marks at stake");
+  ok(fit(0.055)?.ids.join() === "low,m5" || fit(0.055)?.ids.join() === "low", "a small budget checks only the most important ones");
+  ok(fit(0.01) === null, "no money left: no second check");
+}
 
 const files = ["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg", "6.jpg"];
 const pages = (ans: any, f = files) => pagesFor(ev(ans), ["a"], f).map((p: any) => p.n).join();

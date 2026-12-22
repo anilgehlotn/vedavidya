@@ -588,8 +588,9 @@ const unsure = (qe: SheetEvaluation["questions"][number], q: Question) =>
   qe.confidence === "low" || (qe.confidence === "medium" && q.marks >= 2)
   || (!isObjective(q) && qe.steps.length > 0 && Math.abs(qe.steps.reduce((t, st) => t + st.awarded, 0) - qe.marks_awarded) > 0.01);
 
-/** Questions worth a paid second look: unsure ones (above), partial marks on long written answers, and lost marks on
- *  2+ mark written answers when the total is near the pass mark. Small, clear answers aren't checked twice. */
+/** Questions worth a second look: anything the model wasn't sure of, partial marks on longer written answers, marks that
+ *  don't add up, or lost marks when the total is near the pass mark. The cost cap (fitSecondCheck) decides how many of
+ *  them are paid for, most important first. */
 export function doubtfulQuestions(ev: SheetEvaluation, questions: Question[]): string[] {
   const byId = new Map(questions.map((q) => [q.id, q]));
   const max = questions.reduce((t, q) => t + q.marks, 0);
@@ -600,9 +601,9 @@ export function doubtfulQuestions(ev: SheetEvaluation, questions: Question[]): s
     const q = byId.get(qe.question_id);
     if (!q) continue;
     const written = !isObjective(q);
-    if (unsure(qe, q)
+    if (qe.confidence !== "high" || unsure(qe, q)
       || (written && q.marks >= 4 && qe.marks_awarded > 0 && qe.marks_awarded < q.marks)
-      || (written && nearPass && q.marks >= 2 && qe.marks_awarded < q.marks)) ids.push(q.id);
+      || (written && nearPass && qe.marks_awarded < q.marks)) ids.push(q.id);
   }
   return ids;
 }

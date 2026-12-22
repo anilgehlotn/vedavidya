@@ -69,6 +69,7 @@ export default function PublicReport() {
         <Suspense fallback={<Loading />}><SheetView pages={d.files} pageTypes={d.page_types} ev={d.evaluation} questions={d.sections.flatMap((s) => s.questions)} sections={d.sections} score={d.score} max={d.max_score}
           title={`${d.test_title} - ${d.student_name}`} answersHidden={d.answers_hidden}
           loadPage={async (n) => `/api/public/report/${token}/files/${n}`}
+          loadSummary={async () => { const r = await fetch(`/api/public/report/${token}/pdf?sheet=0`); if (!r.ok) throw new Error("Report unavailable"); return r.blob(); }}
           loadBlob={async (n) => { const r = await fetch(`/api/public/report/${token}/files/${n}`); if (!r.ok) throw new Error("Page unavailable"); return r.blob(); }} /></Suspense>
       ) : <div className="card">
         <div className="table-wrap"><table className="t">

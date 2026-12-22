@@ -18,6 +18,8 @@ export interface SheetViewProps {
   loadPage: (n: number) => Promise<string>;
   /** The page as a Blob, for the downloadable marked copy. */
   loadBlob: (n: number) => Promise<Blob>;
+  /** Page 1 of the report as a PDF, put before the marked pages in the download. */
+  loadSummary?: () => Promise<Blob>;
   ev: SheetEvaluation;
   questions: Question[];
   /** The paper's sections: a block of MCQs gets one circled subtotal, like a teacher's correction. */
@@ -81,7 +83,7 @@ export function SheetView(p: SheetViewProps) {
     try {
       const { markedCopyPdf } = await import("../../lib/markedCopy");
       const blobs = await Promise.all(Array.from({ length: p.pages }, (_, i) => (p.pageTypes?.[i] === "pdf" ? Promise.resolve(null) : p.loadBlob(i).catch(() => null))));
-      const pdf = await markedCopyPdf([{ pages: blobs, layout, total: { score: p.score, max: p.max } }], p.title);
+      const pdf = await markedCopyPdf([{ pages: blobs, layout, total: { score: p.score, max: p.max }, summary: await p.loadSummary?.() }], p.title);
       const a = document.createElement("a");
       a.href = URL.createObjectURL(pdf); a.download = `${p.title.replace(/\W+/g, "_")}_marked.pdf`; a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 10000);
@@ -97,7 +99,7 @@ export function SheetView(p: SheetViewProps) {
         <div className="q-chips">
           {order.map((id, i) => <button key={id} type="button" className={`q-chip ${tone(evById.get(id))} ${sel === id ? "on" : ""}`} onClick={() => pick(id, true)}>Q{i + 1}</button>)}
         </div>
-        <button className="btn btn-ghost btn-sm" disabled={busy} onClick={downloadCopy}>{busy ? "Preparing…" : "⤓ Marked copy (PDF)"}</button>
+        <button className="btn btn-ghost btn-sm" disabled={busy} onClick={downloadCopy}>{busy ? "Preparing…" : "⤓ Report + marked sheet (PDF)"}</button>
       </div>
       {err && <div className="error-box" style={{ margin: "0 16px 12px" }}>{err}</div>}
       {!positioned && p.staff && <div className="small muted" style={{ padding: "0 16px 12px" }}>Ticks and marks appear on sheets marked after this update. Re-mark this sheet to add them.</div>}

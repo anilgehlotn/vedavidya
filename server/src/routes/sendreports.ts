@@ -41,7 +41,7 @@ registerJob<{ send_id: string }>("send_report", {
     const lines = [
       `${s.recipient === "parent" ? `${st.name}'s` : "Your"} result for "${r.test.title}"${r.test.subject ? ` (${r.test.subject})` : ""} at ${r.org}:`,
       `Score: ${st.score} / ${st.max} (${Math.round(st.pct)}%) · Class rank ${st.rank} of ${r.results.length} · Class average ${Math.round(r.classAvg)}%`,
-      "The Veda Vidya Report Card is attached as a PDF. It shows marks for every question, the topics to revise and what to practise next.",
+      "The Veda Vidya Report Card is attached as a PDF. Page 1 shows the marks, weak topics and what to practise; the corrected answer sheet follows.",
     ];
     const html = `<div style="font-family:Arial,sans-serif;font-size:15px;color:#17171c;line-height:1.5">
       <p>${escapeHtml(greet)}</p>${lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("")}

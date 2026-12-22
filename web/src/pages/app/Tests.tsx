@@ -421,7 +421,7 @@ export function TestDetail() {
           if (at.page_types?.[n] === "pdf") return null;
           return fetchBlob(`/attempts/${a.id}/files/${n}`).catch(() => null);
         }));
-        sheets.push({ pages, layout: layoutMarks(at.evaluation, at.files, at.paper.sections), total: { score: at.score ?? 0, max: at.max_score ?? 0 }, label: `Roll ${a.roll_no ?? "-"} · ${a.student_name}` });
+        sheets.push({ pages, layout: layoutMarks(at.evaluation, at.files, at.paper.sections), total: { score: at.score ?? 0, max: at.max_score ?? 0 }, summary: await fetchBlob(`/attempts/${a.id}/report.pdf?sheet=0`), label: `Roll ${a.roll_no ?? "-"} · ${a.student_name}` });
       }
       setMarkedBusy("Making the PDF…");
       const out = await markedCopyPdf(sheets, `${d.title} - marked answer sheets`);
@@ -848,6 +848,7 @@ export function AttemptReview() {
         <Suspense fallback={<Loading />}><SheetView pages={d.files} pageTypes={d.page_types} ev={ev} questions={questions} sections={d.paper.sections} score={d.score} max={d.max_score ?? 0}
           title={`${d.test_title} - ${d.student_name}`} answersHidden={d.paper.answers_hidden} staff={editable}
           loadPage={(n) => blobUrl(`/attempts/${d.id}/files/${n}`).then((f) => f.url)}
+          loadSummary={DEMO ? undefined : () => fetchBlob(`/attempts/${d.id}/report.pdf?sheet=0`)}
           loadBlob={(n) => fetchBlob(`/attempts/${d.id}/files/${n}`)} /></Suspense>
       )}
       {editable && d.files > 0 && !(ev && d.score != null) && (
