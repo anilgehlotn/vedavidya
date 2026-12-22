@@ -15,7 +15,13 @@ const filler = [q("pad", 30)], pad = e("pad", 30, 30); // keeps the total away f
 const doubt = (qu: any, ans: any) => doubtfulQuestions(ev(ans, pad), [qu, ...filler]).includes(qu.id);
 
 ok(doubt(q("a", 1, "mcq"), e("a", 1, 0, { confidence: "medium" })), "any doubt makes an answer a candidate for the second check");
-ok(!doubt(q("a", 3), e("a", 3, 1)), "a clearly read 3-mark answer isn't checked twice");
+ok(doubt(q("a", 2), e("a", 2, 1)), "marks lost on a short, clearly read answer are checked");
+ok(doubt(q("a", 3), e("a", 3, 3)), "full marks on a longer written answer are checked (a wrong part is easily missed)");
+ok(!doubt(q("a", 1, "mcq"), e("a", 1, 1)) && !doubt(q("a", 2), e("a", 2, 2)), "short answers with full marks aren't paid for twice");
+ok(!doubt(q("a", 3), e("a", 3, 0, { attempted: false })), "a blank answer isn't paid for twice");
+{ const x = ev(e("a", 2, 2), e("b", 5, 3), e("c", 1, 0, { attempted: false })), qs = [q("a", 2), q("b", 5), q("c", 1)], other = new Map([["a", 1], ["b", 3], ["c", 1]]);
+  ok(doubtfulQuestions(x, qs, other).join() === "a,b,c", "answers the two reads marked differently are checked, also one the first read missed");
+  ok(fitSecondCheck(x, ["a", "b", "c"], qs, ["1.jpg"], 1, other)?.ids.join() === "c,a,b", "and they come first"); }
 ok(doubt(q("a", 1, "mcq"), e("a", 1, 0, { confidence: "low" })), "unclear handwriting is always checked");
 ok(doubt(q("a", 2), e("a", 2, 1, { confidence: "medium" })), "some doubt on a 2-mark answer is checked");
 ok(doubt(q("a", 5), e("a", 5, 3)), "partial marks on a long answer are checked");
@@ -43,6 +49,8 @@ const merge = (first: any, sec: any) => { const x = ev(first); mergeSecondCheck(
 const note = { page: 3, bbox: { x: 0.1, y: 0.1, w: 0.2, h: 0.1 }, text: "first note", mark: "cross" };
 let r = merge(e("a", 5, 3), second(3));
 ok(r.second_check === "agreed" && r.marks_awarded === 3 && r.feedback === "first", "agreement keeps the first marking");
+r = merge(e("a", 5, 3), second(3.5));
+ok(r.marks_awarded === 3.5 && r.second_check === "changed" && !r.needs_review, "half a mark apart: the stronger model's mark, no need to ask the teacher");
 r = merge(e("a", 5, 1, { annotations: [note] }), second(4));
 ok(r.second_check === "changed" && r.marks_awarded === 4 && r.first_marks === 1 && r.needs_review && r.feedback === "second", "disagreement: stronger model's marks, flagged");
 ok(r.transcription === "x" && r.location.page === 3 && r.max_marks === 5 && r.annotations[0].text === "second note", "what was written and where is kept; the red note matches the new marks");

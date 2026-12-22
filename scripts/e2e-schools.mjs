@@ -108,8 +108,9 @@ if (DATA_DIR) {
   const wait = (org) => db.prepare(`SELECT (julianday(min(started_at)) - julianday(min(created_at))) * 86400 AS s FROM jobs WHERE org_id = ? AND type = 'mark_attempt'`).get(org).s;
   const [wA, wE, wB] = [wait(A.org), wait(E.org), wait(B.org)];
   db.close();
-  ok(wE < 2.5, `school E's first sheet started ${wE.toFixed(1)} s after queuing, although school A was already marking 40`);
-  ok(wB < 2.5, `school B's first sheet started ${wB.toFixed(1)} s after queuing`);
+  // The wait is for one running sheet to finish: up to three requests to Claude (two reads and a second check).
+  ok(wE < 3.75, `school E's first sheet started ${wE.toFixed(1)} s after queuing, although school A was already marking 40`);
+  ok(wB < 3.75, `school B's first sheet started ${wB.toFixed(1)} s after queuing`);
   ok(wA < 2.5, `school A started at once too (${wA.toFixed(1)} s)`);
 }
 ok(pc.failed === 10, `school C: every sheet failed cleanly (${pc.failed}/10)`);

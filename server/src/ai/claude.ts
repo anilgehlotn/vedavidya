@@ -356,6 +356,14 @@ const GRADING_RULES =
   "and never award more than a step's maximum. For objective questions award full marks if correct, minus negative_marks if wrong, 0 if unattempted. " +
   "If a question is not attempted, mark attempted=false with 0 marks. If handwriting is unclear, give your best reading and set confidence to low. " +
   "marks_awarded must equal the sum of awarded step marks (or the objective result). " +
+  // How board examiners apply a marking scheme: no marks lost for style, none given for a wrong part.
+  "Apply the rubric the way an experienced board examiner does. Give credit for the idea or method, not for matching the model solution's words: " +
+  "different wording, language or spelling mistakes, untidy or crossed-out work and skipped trivial steps lose nothing when the meaning is right. " +
+  "A correct method with an arithmetic slip loses only the marks of the step where the slip is; when a later step correctly uses that wrong value, give it its marks, " +
+  "so one mistake is never punished twice. A missing or wrong unit costs at most half a mark in an answer, unless the rubric says otherwise. Half marks are allowed. Never deduct for something the rubric doesn't ask for. " +
+  "Judge every sub-part (a, b, c or i, ii, iii) on its own: work out the correct result yourself and compare it with what the student wrote. " +
+  "Using the wrong quantity or formula is a mistake in method, not a slip, and earns nothing for that step; a wrong statement earns nothing, however confident. " +
+  "Before you take marks away, read that part of the handwriting again; before you give full marks, make sure every part is answered and correct. " +
   "For every question where marks were lost, classify the main cause in mistake_type and name the exact slip in mistake_note, " +
   "so the student knows precisely what to fix. Use mistake_type none only for full marks. ";
 
@@ -393,12 +401,13 @@ export async function evaluateSheet(orgId: string, paper: MarkingPaper, files: s
 /**
  * The second check: a stronger model marks only the doubtful answers again, on its own (it isn't told the first marks).
  * `paper` holds just those questions and `pages` just the pages they are on. The reply is short (marks and reasons only).
+ * With read = "again", the low-cost model marks the whole sheet a second time, to find the answers worth checking.
  */
-export async function recheckAnswers(orgId: string, paper: MarkingPaper, pages: { n: number; file: string }[], totalPages: number, maxTokens: number) {
+export async function recheckAnswers(orgId: string, paper: MarkingPaper, pages: { n: number; file: string }[], totalPages: number, maxTokens: number, read: "stronger" | "again" = "stronger") {
   const blocks = (await fileBlocks(pages.map((p) => p.file), RECHECK_EDGE)).flatMap((b, i) => [{ type: "text" as const, text: b.type === "image" ? `Page ${pages[i].n}:` : `Pages from file ${pages[i].n} (PDF):` }, b]);
   return structured<SheetRecheckResult>(orgId, {
-    task: "recheck",
-    effort: "medium",
+    task: read === "again" ? "marking" : "recheck",
+    effort: read === "again" ? "high" : "medium",
     maxTokens,
     format: zodOutputFormat(SheetRecheck),
     system: GRADING_RULES,
@@ -410,7 +419,8 @@ export async function recheckAnswers(orgId: string, paper: MarkingPaper, pages: 
           teacherRules(paper) +
           (pages.length < totalPages ? `Only ${pages.length} of the sheet's ${totalPages} pages are shown: the ones where these answers were found. ` +
             `If part of an answer seems to be on a page you can't see, grade what you can see and set confidence to low.\n\n` : "") +
-          `The answer key lists only some of the paper's questions. Evaluate each of them, in order, and ignore other answers on the pages.`,
+          (read === "again" ? "Evaluate every question in the answer key, in order."
+            : "The answer key lists only some of the paper's questions. Evaluate each of them, in order, and ignore other answers on the pages."),
       },
     ],
   });
@@ -437,7 +447,8 @@ export async function importPaper(orgId: string, paperFiles: string[], keyFiles:
       "You digitise question papers for Indian schools and coaching institutes. Transcribe every question exactly as printed " +
       "(keep the original wording, language, numbering order, options, sections and marks). Never invent, drop or merge questions. " +
       "Use the answer key when provided; otherwise solve each question carefully yourself. For every question write a worked solution " +
-      "and a step-wise marking rubric whose step marks add up exactly to the question's marks. If a question's marks are not printed, " +
+      "and a step-wise marking rubric whose step marks add up exactly to the question's marks, with separate steps for each sub-part " +
+      "(a, b, c or i, ii, iii) that name the expected result. If a question's marks are not printed, " +
       "use the section's marking or a sensible value and mention it in the paper instructions.",
     content: [
       { type: "text", text: "QUESTION PAPER pages:" },
