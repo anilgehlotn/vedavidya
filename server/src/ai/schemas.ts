@@ -95,6 +95,16 @@ export const SheetEvaluation = z.object({
 });
 export type SheetEvaluation = z.infer<typeof SheetEvaluation>;
 
+/** The second check's answer: only what decides the marks and explains them. The first marking already has the
+ *  transcription, positions and margin notes, so they aren't paid for (as output tokens) again. */
+export const SheetRecheck = z.object({
+  questions: z.array(QuestionEvaluation.pick({ question_id: true, attempted: true, marks_awarded: true, confidence: true, feedback: true, mistake_type: true, mistake_note: true }).extend({
+    steps: z.array(z.object({ step: z.string().describe("The rubric step"), max_marks: z.number(), awarded: z.number(),
+      comment: z.string().describe("One short sentence to the student: why this step earned these marks. Maths in LaTeX between $...$") })),
+  })),
+});
+export type SheetRecheck = z.infer<typeof SheetRecheck>;
+
 export const MISTAKE_TYPES = ["concept", "careless", "incomplete", "presentation", "not_attempted"] as const;
 export type MistakeType = (typeof MISTAKE_TYPES)[number] | "none";
 

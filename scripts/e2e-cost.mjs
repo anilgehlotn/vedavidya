@@ -1,0 +1,56 @@
+// The cost cap: marking one student's 4-page sheet (29 questions, 60 marks) must never bill more than Rs 10, even when
+// the handwriting is unclear or the models "think" a lot. The bill is worked out from the tokens the API reports.
+// Usage (server on :4300 with the mock on :4999): node scripts/e2e-cost.mjs
+import { createRequire } from "node:module";
+import { uploadAll, waitProcessed } from "./upload-helper.mjs";
+const require = createRequire(new URL("../server/package.json", import.meta.url));
+const sharp = require("sharp");
+const API = process.env.API ?? "http://localhost:4300/api", MOCK = process.env.MOCK ?? "http://localhost:4999";
+const CAP = Number(process.env.MARK_COST_CAP_INR ?? 10), INR = Number(process.env.INR_PER_USD ?? 95);
+let pass = 0, fail = 0;
+const ok = (c, m) => { if (c) pass++; else { fail++; console.log("  ✗", m); } };
+const call = async (method, p, { token, body } = {}) => {
+  const r = await fetch(API + p, { method, headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: body && JSON.stringify(body) });
+  return { status: r.status, data: await r.json().catch(() => null) };
+};
+const mode = (b) => fetch(`${MOCK}/__mode`, { method: "POST", body: JSON.stringify(b) });
+await fetch(`${MOCK}/__reset`, { method: "POST" }); await mode({ failRate: 0 });
+const s = Date.now().toString(36);
+const tok = (await call("POST", "/auth/register", { body: { institute: "Cost School", name: "Admin", email: `cost-${s}@school.test`, password: "Cost#2026!x" } })).data.token;
+await call("PUT", "/settings/ai", { token: tok, body: { key: "sk-ant-test-valid-cost-0001" } });
+const cases = [["clear handwriting", { thinking: 250 }, 4], ["unclear handwriting", { thinking: 250, lowConfidence: true }, 4], ["models that think a lot", { thinking: 900 }, 4],
+  ["unclear, and thinking a lot", { thinking: 900, lowConfidence: true }, 4], ["an 8-page sheet", { thinking: 250 }, 8]];
+const batch = (await call("POST", "/batches", { token: tok, body: { name: "9th CBSE", course: "CBSE" } })).data.id;
+await call("POST", "/students/bulk", { token: tok, body: { batch_id: batch, csv: cases.map((_, i) => `Student ${i + 1},${i + 1}`).join("\n") } });
+const lorem = "Explain how the wavelength, frequency and speed of a sound wave are related, and work out the missing value. ";
+const q = (i, type, marks) => ({ id: `q${i}`, type, text: `${i}. ${lorem}`, options: type === "mcq" ? ["Longitudinal", "Transverse", "Both", "Neither"] : [], correct_option: type === "mcq" ? 0 : null, numeric_answer: null, marks, negative_marks: 0,
+  difficulty: "medium", topic: "Sound", solution: lorem.repeat(marks), rubric: Array.from({ length: marks }, (_, k) => ({ step: `Step ${k + 1}: states and uses the right relation`, marks: 1 })) });
+const questions = [...Array(12)].map((_, i) => q(i + 1, "mcq", 1)).concat([...Array(9)].map((_, i) => q(i + 13, "short", 2)), [...Array(5)].map((_, i) => q(i + 22, "short", 3)), [...Array(3)].map((_, i) => q(i + 27, "long", 5)));
+const paper = (await call("POST", "/papers", { token: tok, body: { title: "Sound Waves", duration_min: 60, sections: [{ name: "A", instructions: "", questions }] } })).data;
+const test = (await call("POST", "/tests", { token: tok, body: { title: "Cost test", paper_id: paper.id, mode: "offline", batch_ids: [batch] } })).data.id;
+const page = await sharp({ create: { width: 1414, height: 2000, channels: 3, background: "#fdfdf8" } }).jpeg().toBuffer();
+const atts = (await call("GET", `/tests/${test}`, { token: tok })).data.attempts;
+for (const [i, c] of cases.entries()) {
+  const files = Array.from({ length: c[2] }, (_, k) => [`p${k + 1}.jpg`, page]);
+  await call("POST", `/attempts/${atts.find((a) => a.student_name === `Student ${i + 1}`).id}/files`, { token: tok, body: { upload_ids: await uploadAll(API, tok, files, "student_sheet") } });
+}
+await waitProcessed(API, tok, test);
+const bill = async () => (await call("GET", "/settings/ai/usage", { token: tok })).data.items.filter((i) => ["marking", "recheck"].includes(i.task));
+const sum = (items, t) => items.filter((i) => !t || i.task === t).reduce((x, i) => x + i.usd, 0) * INR;
+for (const [i, [name, m, pages]] of cases.entries()) {
+  const id = atts.find((a) => a.student_name === `Student ${i + 1}`).id, before = await bill();
+  await mode({ lowConfidence: false, ...m });
+  await call("POST", `/tests/${test}/evaluate`, { token: tok, body: { attempt_ids: [id] } });
+  let a; for (let k = 0; k < 150; k++) { a = (await call("GET", `/attempts/${id}`, { token: tok })).data; if (a.status !== "evaluating") break; await new Promise((r) => setTimeout(r, 300)); }
+  const after = await bill(), cost = sum(after) - sum(before), cap = CAP * Math.max(1, pages / 4);
+  const qs = a.evaluation?.questions ?? [];
+  console.log(`  ${name}: Rs ${cost.toFixed(2)} (Haiku ${(sum(after, "marking") - sum(before, "marking")).toFixed(2)} + Sonnet ${(sum(after, "recheck") - sum(before, "recheck")).toFixed(2)}), ${qs.filter((x) => x.second_check).length} answers double-checked, ${qs.filter((x) => x.needs_review).length} for the teacher`);
+  ok(a.status === "evaluated" && qs.length === 29, `${name}: marked (${a.status} ${a.error ?? ""})`);
+  ok(cost > 0 && cost <= cap, `${name}: Rs ${cost.toFixed(2)} is within the Rs ${cap} cap`);
+  ok(qs.every((x) => x.confidence !== "low" || x.second_check || x.needs_review), `${name}: no unclear answer slips through (double-checked or sent to the teacher)`);
+}
+const items = (await call("GET", "/settings/ai/usage", { token: tok })).data.items;
+ok(items.every((i) => /haiku-5-5|sonnet-5-6/.test(i.model)), `only Haiku and Sonnet 5.6 were used (${items.map((i) => i.model).join(", ")})`);
+await fetch(`${MOCK}/__reset`, { method: "POST" });
+console.log(fail ? `✗ ${fail} failed, ${pass} passed` : `✓ ${pass} cost checks passed, 0 failed`);
+process.exit(fail ? 1 : 0);

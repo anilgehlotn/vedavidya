@@ -3,43 +3,75 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import path from "node:path";
+import sharp from "sharp";
 import { one, run } from "../db.js";
 import { storage } from "../lib/storage.js";
 import { decrypt } from "../secrets.js";
 import { AppError } from "../lib/errors.js";
 import { jobContext } from "../lib/jobs.js";
-import { GeneratedPaper, SheetEvaluation, PracticePlan, ReteachBrief, SubtopicTags, Question, PageIdentification, type Section } from "./schemas.js";
+import { GeneratedPaper, SheetEvaluation, SheetRecheck, type SheetRecheck as SheetRecheckResult, PracticePlan, ReteachBrief, SubtopicTags, Question, PageIdentification, type Section } from "./schemas.js";
 
 // ---- Which model does which job ----
-// "mixed" (default): the strongest model writes question papers and answer keys (one request per test, and an
-// error there affects every student), the low-cost model marks each answer sheet, and the mid model re-checks
-// only doubtful answers. Institutes can switch to one model for everything in Settings → AI engine.
+// "mixed" (default): Sonnet reads question papers and writes answer keys (once per paper), Haiku marks each answer
+// sheet, and Sonnet re-checks doubtful answers within a cost cap per student (see markingCapUsd). "budget" skips the
+// second check: unsure answers are flagged for the teacher instead. Institutes can also pick one model for everything in Settings → AI engine.
 export const MODELS = {
   opus: process.env.CLAUDE_MODEL_STRONG ?? "claude-opus-5-5",
-  sonnet: process.env.CLAUDE_MODEL_MID ?? "claude-sonnet-5-5",
+  sonnet: process.env.CLAUDE_MODEL_MID ?? "claude-sonnet-5-6",
   haiku: process.env.CLAUDE_MODEL_FAST ?? "claude-haiku-5-5",
 };
 export type AiTask = "paper" | "marking" | "recheck" | "tagging" | "practice" | "brief" | "identify";
-export type AiMode = "mixed" | "sonnet" | "opus";
+export const AI_MODE_IDS = ["mixed", "budget", "sonnet", "opus"] as const;
+export type AiMode = (typeof AI_MODE_IDS)[number];
 export const AI_MODES: Record<AiMode, Record<AiTask, string | null>> = {
-  mixed: { paper: MODELS.opus, marking: MODELS.haiku, recheck: MODELS.sonnet, tagging: MODELS.haiku, practice: MODELS.sonnet, brief: MODELS.sonnet, identify: MODELS.haiku },
+  mixed: { paper: MODELS.sonnet, marking: MODELS.haiku, recheck: MODELS.sonnet, tagging: MODELS.haiku, practice: MODELS.sonnet, brief: MODELS.sonnet, identify: MODELS.haiku },
+  budget: { paper: MODELS.sonnet, marking: MODELS.haiku, recheck: null, tagging: MODELS.haiku, practice: MODELS.sonnet, brief: MODELS.sonnet, identify: MODELS.haiku },
   sonnet: { paper: MODELS.sonnet, marking: MODELS.sonnet, recheck: null, tagging: MODELS.sonnet, practice: MODELS.sonnet, brief: MODELS.sonnet, identify: MODELS.sonnet },
   opus: { paper: MODELS.opus, marking: MODELS.opus, recheck: null, tagging: MODELS.opus, practice: MODELS.opus, brief: MODELS.opus, identify: MODELS.sonnet },
 };
 /** USD per million tokens (input, output, cache read, cache write), used for the cost estimate in Settings. */
 export const PRICES: Record<string, { in: number; out: number; cacheRead: number; cacheWrite: number }> = {
   "claude-opus-5-5": { in: 4, out: 20, cacheRead: 0.2, cacheWrite: 5 },
+  "claude-sonnet-5-6": { in: 2, out: 10, cacheRead: 0.1, cacheWrite: 2.5 },
   "claude-sonnet-5-5": { in: 2, out: 10, cacheRead: 0.1, cacheWrite: 2.5 },
   "claude-haiku-5-5": { in: 0.1, out: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
 };
 export const aiModeOf = (orgId: string): AiMode => {
   const m = one<{ ai_mode: string | null }>("SELECT ai_mode FROM orgs WHERE id = ?", orgId)?.ai_mode;
-  return m === "sonnet" || m === "opus" ? m : "mixed";
+  return AI_MODE_IDS.find((x) => x === m) ?? "mixed";
 };
+const costUsd = (model: string, u: any) => {
+  const p = PRICES[model] ?? PRICES[MODELS.sonnet] ?? PRICES["claude-sonnet-5-6"];
+  return ((u?.input_tokens ?? 0) * p.in + (u?.output_tokens ?? 0) * p.out + (u?.cache_read_input_tokens ?? 0) * p.cacheRead + (u?.cache_creation_input_tokens ?? 0) * p.cacheWrite) / 1e6;
+};
+
+// ---- Cost cap per student (mixed mode) ----
+// Marking one student's sheet may cost at most MARK_COST_CAP_INR for up to 4 pages (longer sheets in proportion).
+// Haiku's marking comes first and costs little; the Sonnet second check only gets what is left.
+export const INR_PER_USD = Number(process.env.INR_PER_USD ?? 95); // a little above the market rate, to stay on the safe side
+const MARK_CAP_INR = Number(process.env.MARK_COST_CAP_INR ?? 10), CAP_PAGES = 4;
+export const markingCapUsd = (pages: number) => (MARK_CAP_INR / INR_PER_USD) * Math.max(1, pages / CAP_PAGES);
+/** What each marking job has spent so far, earlier tries included. */
+const jobSpend = new Map<string, number>();
+export const spentUsd = () => jobSpend.get(jobContext()?.job.id ?? "") ?? 0;
+function addSpend(usd: number) {
+  const id = jobContext()?.job.id;
+  if (!id) return;
+  if (jobSpend.size > 5000) jobSpend.delete(jobSpend.keys().next().value!);
+  jobSpend.set(id, (jobSpend.get(id) ?? 0) + usd);
+}
+// Second check: pages are sent at 1568 px (sharp enough for handwriting; at most 56 × 56 image tokens each).
+const RECHECK_EDGE = 1568, PAGE_TOKENS = 3136, PDF_TOKENS = 30_000;
+/** The most output tokens a second check may use within `budgetUsd`, after paying for its input. */
+export function recheckTokens(budgetUsd: number, pages: { file: string }[], keyChars: number) {
+  const p = PRICES[MODELS.sonnet] ?? PRICES["claude-sonnet-5-6"];
+  const input = pages.reduce((t, x) => t + (/\.pdf$/i.test(x.file) ? PDF_TOKENS : PAGE_TOKENS), 0) + Math.ceil(keyChars / 2.5) + 2500; // + instructions and answer format
+  return Math.floor((budgetUsd - (input * p.in) / 1e6) / (p.out / 1e6));
+}
 /** The model for a job, or null when the job is switched off in this mode (re-checks outside "mixed"). */
 export const modelFor = (orgId: string, task: AiTask) => AI_MODES[aiModeOf(orgId)][task];
 // Server-side refusal fallback is available on these models (not on Haiku).
-const HAS_FALLBACK = new Set(["claude-opus-5-5", "claude-sonnet-5-5"]);
+const HAS_FALLBACK = new Set(["claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5"]);
 const MAX_REQUEST_BYTES = 30 * 1024 * 1024; // API request limit is 32 MB
 
 /** A user-facing AI problem. `retryable` says whether trying again later could help (busy/overloaded vs. a bad key);
@@ -165,6 +197,8 @@ async function structured<T>(orgId: string, opts: {
   content: Anthropic.Beta.BetaContentBlockParam[];
   format: ReturnType<typeof zodOutputFormat<any>>;
   effort: "low" | "medium" | "high";
+  /** Output limit (thinking included): caps what the request can cost. */
+  maxTokens?: number;
 }): Promise<T> {
   const { client, gate } = clientFor(orgId);
   const model = modelFor(orgId, opts.task) ?? MODELS.sonnet;
@@ -172,19 +206,31 @@ async function structured<T>(orgId: string, opts: {
   const signal = jobContext()?.signal;
   const release = await gate.acquire();
   if (signal?.aborted) { release(); throw new AiError("The request to Claude was stopped (time limit reached).", true, false, "JOB_TIMEOUT"); }
-  const run = async (withFallback: boolean) => {
+  const run = async (withFallback: boolean, model_ = model) => {
     const params: any = {
-      model,
-      max_tokens: 64000,
+      model: model_,
+      max_tokens: opts.maxTokens ?? 64000,
       system: opts.system,
       output_config: { effort: opts.effort, format: opts.format },
       messages: [{ role: "user", content: opts.content }],
     };
     if (withFallback) { params.betas = ["server-side-fallback-2026-07-01"]; params.fallbacks = "default"; }
-    const msg: any = await client.beta.messages.stream(params, signal ? { signal } : undefined).finalMessage();
-    recordUsage(orgId, opts.task, msg.model ?? model, msg.usage);
+    const stream = client.beta.messages.stream(params, signal ? { signal } : undefined);
+    // Usage is taken from the stream, so answers that turn out unreadable or cut off (still billed) are counted too.
+    let seen: any = null;
+    stream.on("streamEvent", (_e: unknown, snapshot: any) => { seen = snapshot; });
+    let msg: any;
+    try { msg = await stream.finalMessage(); }
+    catch (e) {
+      if (seen?.stop_reason === "max_tokens") throw new AiError("The response was too long. Try fewer questions or fewer pages.", false, false, "AI_TOO_LONG", e);
+      throw e;
+    } finally {
+      const m = msg ?? seen;
+      if (m?.usage) { recordUsage(orgId, opts.task, m.model ?? model_, m.usage); addSpend(costUsd(m.model ?? model_, m.usage)); }
+    }
     if (msg.stop_reason === "refusal") throw new AiError("Claude declined this request.", false, false, "AI_REFUSED");
     if (msg.stop_reason === "max_tokens") throw new AiError("The response was too long. Try fewer questions or fewer pages.", false, false, "AI_TOO_LONG");
+    if (msg.stop_reason === "schema_enforcement_failed") throw new AiError("Claude's answer couldn't be read. Please try again.", true, false, "AI_BAD_OUTPUT");
     const text = msg.content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
     try { return opts.format.parse(text) as T; }
     catch (e) { throw new AiError("Claude's answer couldn't be read. Please try again.", true, false, "AI_BAD_OUTPUT", e); }
@@ -193,6 +239,8 @@ async function structured<T>(orgId: string, opts: {
     try { return await run(HAS_FALLBACK.has(model)); }
     catch (e) {
       if (e instanceof Anthropic.BadRequestError && /fallback|beta/i.test(e.message)) return await run(false);
+      // A brand-new model may not have reached this Anthropic account yet: use the previous Sonnet meanwhile.
+      if (e instanceof Anthropic.NotFoundError && model === "claude-sonnet-5-6") return await run(true, "claude-sonnet-5-5");
       throw e;
     }
   } catch (e) {
@@ -214,6 +262,7 @@ export async function verifyKey(apiKey: string): Promise<{ ok: true; model: stri
   for (const id of [...new Set(Object.values(MODELS))]) {
     try { const m = await c.models.retrieve(id); names.push((m as any).display_name ?? id); }
     catch (e) {
+      if (e instanceof Anthropic.NotFoundError && (id === "claude-sonnet-5-6" || id === MODELS.opus)) continue; // Sonnet 5.5 stands in; Opus is only used in Opus mode
       if (e instanceof Anthropic.NotFoundError) return { ok: false, error: `The key works, but this account can't use ${id}.` };
       // While saving a key, say what to do about it here (not "check it in Settings", where the person already is).
       if (e instanceof Anthropic.AuthenticationError) return { ok: false, error: "Anthropic didn't accept this key. Copy the whole key again (it starts with sk-ant- and is shown in full only once, when you create it), check it hasn't been deleted or disabled, or create a new key at platform.claude.com → API keys." };
@@ -270,7 +319,7 @@ export async function generatePaper(orgId: string, spec: PaperSpec) {
 const MIME: Record<string, string> = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".pdf": "application/pdf" };
 
 /** Page images (storage keys) as content blocks. Older uploads may still be whole PDFs. */
-async function fileBlocks(keys: string[]): Promise<Anthropic.Beta.BetaContentBlockParam[]> {
+async function fileBlocks(keys: string[], maxEdge?: number): Promise<Anthropic.Beta.BetaContentBlockParam[]> {
   let total = 0;
   const out: Anthropic.Beta.BetaContentBlockParam[] = [];
   for (const key of keys) {
@@ -278,57 +327,90 @@ async function fileBlocks(keys: string[]): Promise<Anthropic.Beta.BetaContentBlo
     if (!mime) throw new AiError(`Unsupported file type: ${path.basename(key)}`, false, false, "FILE_PROBLEM");
     let buf: Buffer;
     try { buf = await storage.read(key); } catch (e) { throw new AiError(`An uploaded page is missing (page file ${path.basename(key)}). Please upload this sheet again.`, false, false, "PAGE_MISSING", e); }
+    const isPdf = path.extname(key).toLowerCase() === ".pdf";
+    if (maxEdge && !isPdf) buf = await sharp(buf).rotate().resize({ width: maxEdge, height: maxEdge, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer();
     const data = buf.toString("base64");
     total += data.length;
     if (total > MAX_REQUEST_BYTES) throw new AiError("This answer sheet is too large to send in one go. Upload fewer or smaller pages.", false, false, "SHEET_TOO_LARGE");
     out.push(mime === "application/pdf"
       ? { type: "document", source: { type: "base64", media_type: "application/pdf", data } }
-      : { type: "image", source: { type: "base64", media_type: mime as "image/jpeg", data } });
+      : { type: "image", source: { type: "base64", media_type: (maxEdge ? "image/jpeg" : mime) as "image/jpeg", data } });
   }
   return out;
 }
+
+type MarkingPaper = { title: string; subject: string | null; sections: Section[]; marking_notes?: string | null };
+const answerKey = (paper: MarkingPaper) => paper.sections.flatMap((s) => s.questions).map((q) => ({
+  id: q.id, type: q.type, marks: q.marks, negative_marks: q.negative_marks, question: q.text,
+  options: q.options.length ? q.options : undefined,
+  correct_option: q.correct_option, numeric_answer: q.numeric_answer,
+  model_solution: q.solution, rubric: q.rubric,
+}));
+const teacherRules = (paper: MarkingPaper) => (paper.marking_notes?.trim()
+  ? `The teacher's own marking rules (follow them; they override general habits but never the rubric's maximum marks):\n${paper.marking_notes.trim()}\n\n` : "");
+/** How to grade: shared by the first marking and the second check, so both follow the same rules. */
+const GRADING_RULES =
+  "You are a meticulous, fair examiner grading handwritten answer sheets like an experienced teacher. " +
+  "Read the student's handwriting carefully (including Hindi/Sanskrit/regional scripts, formulas and diagrams). " +
+  "Grade every question in the answer key: award step-wise partial credit strictly according to the rubric, accept valid alternative methods, " +
+  "and never award more than a step's maximum. For objective questions award full marks if correct, minus negative_marks if wrong, 0 if unattempted. " +
+  "If a question is not attempted, mark attempted=false with 0 marks. If handwriting is unclear, give your best reading and set confidence to low. " +
+  "marks_awarded must equal the sum of awarded step marks (or the objective result). " +
+  "For every question where marks were lost, classify the main cause in mistake_type and name the exact slip in mistake_note, " +
+  "so the student knows precisely what to fix. Use mistake_type none only for full marks. ";
 
 /**
  * Marks one student's sheet. With `part`, these files are only some pages of a longer sheet (chunked grading):
  * pages keep their real numbers, and questions whose answers aren't on these pages come back as not attempted.
  */
-export async function evaluateSheet(orgId: string, paper: { title: string; subject: string | null; sections: Section[]; marking_notes?: string | null }, files: string[],
-  task: "marking" | "recheck" = "marking", part?: { first: number; total: number }) {
+export async function evaluateSheet(orgId: string, paper: MarkingPaper, files: string[], part?: { first: number; total: number }) {
   if (!files.length) throw new AiError("No pages uploaded for this student.", false, false, "NO_PAGES");
-  const key = paper.sections.flatMap((s) => s.questions).map((q) => ({
-    id: q.id, type: q.type, marks: q.marks, negative_marks: q.negative_marks, question: q.text,
-    options: q.options.length ? q.options : undefined,
-    correct_option: q.correct_option, numeric_answer: q.numeric_answer,
-    model_solution: q.solution, rubric: q.rubric,
-  }));
   // Number every page so the model can say where each answer is (for drawing ticks and marks on the sheet).
   const first = part?.first ?? 1;
   const blocks = (await fileBlocks(files)).flatMap((b, i) => [{ type: "text" as const, text: b.type === "image" ? `Page ${first + i}:` : `Pages from file ${first + i} (PDF):` }, b]);
   return structured<import("./schemas.js").SheetEvaluation>(orgId, {
-    task,
+    task: "marking",
     effort: "high",
     format: zodOutputFormat(SheetEvaluation),
-    system:
-      "You are a meticulous, fair examiner grading handwritten answer sheets like an experienced teacher. " +
-      "Read the student's handwriting carefully (including Hindi/Sanskrit/regional scripts, formulas and diagrams). " +
-      "Grade every question in the answer key: award step-wise partial credit strictly according to the rubric, accept valid alternative methods, " +
-      "and never award more than a step's maximum. For objective questions award full marks if correct, minus negative_marks if wrong, 0 if unattempted. " +
-      "If a question is not attempted, mark attempted=false with 0 marks. If handwriting is unclear, give your best reading and set confidence to low. " +
-      "marks_awarded must equal the sum of awarded step marks (or the objective result). " +
-      "For every question where marks were lost, classify the main cause in mistake_type and name the exact slip in mistake_note, " +
-      "so the student knows precisely what to fix. Use mistake_type none only for full marks. " +
+    system: GRADING_RULES +
       "For every question also give its location on the pages: the page where the answer ends, the answer's top and bottom, " +
       "and the point just right of the final answer where a teacher would write the tick or cross, all as fractions of that page's size.",
     content: [
       ...blocks,
       {
         type: "text",
-        text: `These pages are one student's answer sheet for "${paper.title}" (${paper.subject ?? ""}).\n\nAnswer key with rubrics (JSON):\n${JSON.stringify(key)}\n\n` +
-          (paper.marking_notes?.trim() ? `The teacher's own marking rules (follow them; they override general habits but never the rubric's maximum marks):\n${paper.marking_notes.trim()}\n\n` : "") +
+        text: `These pages are one student's answer sheet for "${paper.title}" (${paper.subject ?? ""}).\n\nAnswer key with rubrics (JSON):\n${JSON.stringify(answerKey(paper))}\n\n` +
+          teacherRules(paper) +
           (part ? `These are pages ${first}–${first + files.length - 1} of the student's ${part.total}-page sheet; the other pages are marked separately. ` +
             `Grade only answers written on these pages; for a question whose answer is not on these pages, set attempted=false, 0 marks and empty annotations. ` +
             `If an answer starts or ends outside these pages, grade the part you can see and set confidence to low.\n\n` : "") +
           `Evaluate every question in the answer key, in order.`,
+      },
+    ],
+  });
+}
+
+/**
+ * The second check: a stronger model marks only the doubtful answers again, on its own (it isn't told the first marks).
+ * `paper` holds just those questions and `pages` just the pages they are on. The reply is short (marks and reasons only).
+ */
+export async function recheckAnswers(orgId: string, paper: MarkingPaper, pages: { n: number; file: string }[], totalPages: number, maxTokens: number) {
+  const blocks = (await fileBlocks(pages.map((p) => p.file), RECHECK_EDGE)).flatMap((b, i) => [{ type: "text" as const, text: b.type === "image" ? `Page ${pages[i].n}:` : `Pages from file ${pages[i].n} (PDF):` }, b]);
+  return structured<SheetRecheckResult>(orgId, {
+    task: "recheck",
+    effort: "medium",
+    maxTokens,
+    format: zodOutputFormat(SheetRecheck),
+    system: GRADING_RULES,
+    content: [
+      ...blocks,
+      {
+        type: "text",
+        text: `These pages are from one student's answer sheet for "${paper.title}" (${paper.subject ?? ""}).\n\nAnswer key with rubrics (JSON):\n${JSON.stringify(answerKey(paper))}\n\n` +
+          teacherRules(paper) +
+          (pages.length < totalPages ? `Only ${pages.length} of the sheet's ${totalPages} pages are shown: the ones where these answers were found. ` +
+            `If part of an answer seems to be on a page you can't see, grade what you can see and set confidence to low.\n\n` : "") +
+          `The answer key lists only some of the paper's questions. Evaluate each of them, in order, and ignore other answers on the pages.`,
       },
     ],
   });

@@ -1,0 +1,48 @@
+// Second-check rules: which answers are worth paying for twice, which pages are sent, and how the two markings merge.
+// Usage: cd server && npx tsx ../scripts/unit-recheck.mts   (uses a throwaway database)
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "vv-recheck-"));
+const { doubtfulQuestions, pagesFor, mergeSecondCheck } = await import("../server/src/routes/tests.js");
+let pass = 0, fail = 0;
+const ok = (c: unknown, m: string) => { if (c) pass++; else { fail++; console.log("  ✗", m); } };
+const q = (id: string, marks: number, type = "short") => ({ id, type, marks, negative_marks: 0, text: "", options: [], rubric: [], topic: "", solution: "" }) as any;
+const e = (id: string, marks: number, got: number, o: any = {}) => ({ question_id: id, attempted: true, transcription: "x", steps: [], marks_awarded: got, max_marks: marks, feedback: "first", confidence: "high",
+  mistake_type: "concept", mistake_note: "first note", location: { page: 3, top: 0.1, bottom: 0.3, mark_x: 0.5, mark_y: 0.3 }, annotations: [], ...o }) as any;
+const ev = (...qs: any[]) => ({ questions: qs, strengths: [], gaps: [], overall_feedback: "", student_name_on_sheet: null }) as any;
+const filler = [q("pad", 30)], pad = e("pad", 30, 30); // keeps the total away from the pass mark
+const doubt = (qu: any, ans: any) => doubtfulQuestions(ev(ans, pad), [qu, ...filler]).includes(qu.id);
+
+ok(!doubt(q("a", 1, "mcq"), e("a", 1, 0, { confidence: "medium" })), "a 1-mark answer with slight doubt isn't checked twice");
+ok(!doubt(q("a", 3), e("a", 3, 1)), "a clearly read 3-mark answer isn't checked twice");
+ok(doubt(q("a", 1, "mcq"), e("a", 1, 0, { confidence: "low" })), "unclear handwriting is always checked");
+ok(doubt(q("a", 2), e("a", 2, 1, { confidence: "medium" })), "some doubt on a 2-mark answer is checked");
+ok(doubt(q("a", 5), e("a", 5, 3)), "partial marks on a long answer are checked");
+ok(doubt(q("a", 3), e("a", 3, 3, { steps: [{ step: "s", max_marks: 3, awarded: 1, comment: "" }] })), "marks that don't add up are checked");
+ok(doubtfulQuestions(ev(e("a", 2, 1), e("b", 1, 0), e("c", 3, 1)), [q("a", 2), q("b", 1), q("c", 3)]).join() === "a,c", "near the pass mark, lost marks on 2+ mark answers are checked");
+
+const files = ["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg", "6.jpg"];
+const pages = (ans: any, f = files) => pagesFor(ev(ans), ["a"], f).map((p: any) => p.n).join();
+ok(pages(e("a", 5, 3)) === "2,3", `only the answer's page and the one before (${pages(e("a", 5, 3))})`);
+ok(pages(e("a", 5, 3, { location: { page: 1 } })) === "1", "first page: nothing before it");
+ok(pages(e("a", 5, 3, { annotations: [{ page: 5, text: "x", mark: "cross", bbox: {} }] })) === "2,3,5", "pages with a note on the answer too");
+ok(pages(e("a", 5, 3, { confidence: "low" })) === "1,2,3,4,5,6", "unclear handwriting: every page");
+ok(pages(e("a", 5, 3, { location: { page: 0 } })) === "1,2,3,4,5,6", "place unknown: every page");
+ok(pages(e("a", 5, 3), ["scan.pdf", "2.jpg", "3.jpg"]) === "1,2,3", "old PDF uploads: everything");
+
+const second = (got: number, o: any = {}) => ({ questions: [{ question_id: "a", attempted: true, marks_awarded: got, confidence: "high", feedback: "second", mistake_type: "careless", mistake_note: "second note", steps: [], ...o }] }) as any;
+const merge = (first: any, sec: any) => { const x = ev(first); mergeSecondCheck(x, sec, ["a"], [q("a", 5)]); return x.questions[0]; };
+const note = { page: 3, bbox: { x: 0.1, y: 0.1, w: 0.2, h: 0.1 }, text: "first note", mark: "cross" };
+let r = merge(e("a", 5, 3), second(3));
+ok(r.second_check === "agreed" && r.marks_awarded === 3 && r.feedback === "first", "agreement keeps the first marking");
+r = merge(e("a", 5, 1, { annotations: [note] }), second(4));
+ok(r.second_check === "changed" && r.marks_awarded === 4 && r.first_marks === 1 && r.needs_review && r.feedback === "second", "disagreement: stronger model's marks, flagged");
+ok(r.transcription === "x" && r.location.page === 3 && r.max_marks === 5 && r.annotations[0].text === "second note", "what was written and where is kept; the red note matches the new marks");
+ok(merge(e("a", 5, 1, { annotations: [note] }), second(5)).annotations.length === 0, "no correction note left on an answer raised to full marks");
+r = merge(e("a", 5, 3), second(0, { attempted: false }));
+ok(r.marks_awarded === 3 && r.needs_review && r.second_check === "failed", "an answer the second check couldn't find keeps its marks and is flagged");
+r = merge(e("a", 5, 3), null);
+ok(r.marks_awarded === 3 && r.needs_review, "a failed second check keeps the first marks and flags the answer");
+console.log(fail ? `✗ ${fail} second-check rules failed` : `✓ ${pass} second-check rules passed`);
+process.exit(fail ? 1 : 0);

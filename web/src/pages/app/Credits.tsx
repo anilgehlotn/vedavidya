@@ -6,7 +6,7 @@ export interface CreditInfo {
   balance: { free: number; paid: number; total: number; monthly_free: number; resets_on: string; own_key: boolean };
   prices: Record<string, number>; labels: Record<string, string>;
   /** Credits to mark one sheet (up to 8 pages) in each marking-quality mode. */
-  mark_by_mode: Record<"mixed" | "sonnet" | "opus", number>;
+  mark_by_mode: Record<"mixed" | "budget" | "sonnet" | "opus", number>;
   history: { id: number; kind: string; bucket: string; amount: number; action: string | null; note: string | null; created_at: string }[];
 }
 

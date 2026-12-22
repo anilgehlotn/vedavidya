@@ -133,14 +133,21 @@ function assistFrom(text) {
     rubric: [{ step: "Writes the equation", marks: q.marks / 2 }, { step: "Solves for x", marks: q.marks / 2 + 1 }] };
 }
 
-function streamText(res, model, text) {
+// Bills like the real thing: ~3,700 tokens a page photo, text by length, and "thinking" per question on top of the answer
+// (mode.thinking tokens each). An answer that would pass max_tokens is cut off there, and still billed.
+function streamText(res, model, text, body) {
+  const parts = body?.messages?.[0]?.content ?? [];
+  const input = 300 + parts.reduce((t, b) => t + (b.type === "text" ? Math.ceil(b.text.length / 3) : 3700), 0);
+  const questions = (text.match(/"question_id"/g) ?? []).length;
+  let output = Math.ceil(text.length / 3) + questions * (mode.thinking ?? 250), stop = "end_turn";
+  if (body?.max_tokens && output > body.max_tokens) { output = body.max_tokens; stop = "max_tokens"; text = text.slice(0, 200); }
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", "request-id": "req_mock" });
   const ev = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
-  ev("message_start", { message: { id: "msg_mock", type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 100, output_tokens: 1 } } });
+  ev("message_start", { message: { id: "msg_mock", type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: input, output_tokens: 1 } } });
   ev("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
   for (let i = 0; i < text.length; i += 400) ev("content_block_delta", { index: 0, delta: { type: "text_delta", text: text.slice(i, i + 400) } });
   ev("content_block_stop", { index: 0 });
-  ev("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 500 } });
+  ev("message_delta", { delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: output } });
   ev("message_stop", {});
   res.end();
 }
@@ -226,10 +233,10 @@ http.createServer((req, res) => {
         : /Create an original question paper/.test(text) ? paperFrom(text)
         : /Transcribe this question paper/.test(text) ? importedPaper(content, /ANSWER KEY/.test(text))
         : evaluationFrom(text, content.filter((b) => b.type === "image").length || 1);
-      if (mode.garbage > 0) { mode.garbage--; return setTimeout(() => streamText(res, body.model, "this is not json"), 50); }
+      if (mode.garbage > 0) { mode.garbage--; return setTimeout(() => streamText(res, body.model, "this is not json", body), 50); }
       inFlight++; stats.maxInFlight = Math.max(stats.maxInFlight ?? 0, inFlight);
       const wait = mode.latency ? rnd(mode.latency * 0.7, mode.latency * 1.3) : rnd(100, 600);
-      return setTimeout(() => { inFlight--; streamText(res, body.model, JSON.stringify(out)); }, wait);
+      return setTimeout(() => { inFlight--; streamText(res, body.model, JSON.stringify(out), body); }, wait);
     }
     apiError(res, 404, "not_found_error", `no route ${req.method} ${url.pathname}`);
   });

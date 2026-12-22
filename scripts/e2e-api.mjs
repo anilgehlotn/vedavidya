@@ -87,7 +87,7 @@ section("Settings → AI engine (Claude API key)");
   ok(s0.data.own_key === false && s0.data.demo === false && s0.data.configured === Boolean(s0.data.platform_available), "no own key initially; AI available through the platform key");
   await expect("key wrong format → 400", 400, "PUT", "/settings/ai", { token: admin, body: { key: "hello-this-is-not-a-key-at-all" } });
   const bad = await expect("key rejected by Claude → 400", 400, "PUT", "/settings/ai", { token: admin, body: { key: "sk-ant-api03-wrongwrongwrongwrong" } });
-  ok(/rejected/i.test(bad.data.error), "rejected key message");
+  ok(/didn't accept this key/i.test(bad.data.error) && /platform\.claude\.com/.test(bad.data.error), "rejected key message");
   const KEY = "sk-ant-test-valid-abcdefghijklmnop1234";
   const s1 = await expect("save valid key", 200, "PUT", "/settings/ai", { token: admin, body: { key: KEY } });
   ok(s1.data.configured === true && s1.data.hint === "…1234", "configured with hint");
@@ -583,10 +583,10 @@ section("Test first, paper later (guided flow)");
 section("Mixed models: routing, second check, cost meter");
 {
   const st = (await expect("AI status", 200, "GET", "/settings/ai", { token: admin })).data;
-  ok(st.mode === "mixed" && /opus/.test(st.models.paper) && /haiku/.test(st.models.marking) && /sonnet/.test(st.models.recheck), `mixed by default (${JSON.stringify(st.models)})`);
+  ok(st.mode === "mixed" && st.models.paper === "claude-sonnet-5-6" && /haiku/.test(st.models.marking) && /sonnet/.test(st.models.recheck), `mixed by default (${JSON.stringify(st.models)})`);
   const u = (await expect("usage", 200, "GET", "/settings/ai/usage", { token: teacher })).data;
   const keys = u.items.map((i) => `${i.task}:${i.model}`);
-  ok(keys.some((k) => /^paper:claude-opus/.test(k)), "question papers used Opus");
+  ok(keys.some((k) => /^paper:claude-sonnet-5-6/.test(k)) && !keys.some((k) => /opus/.test(k)), "question papers used Sonnet 5.6; nothing used Opus");
   ok(keys.some((k) => /^marking:claude-haiku/.test(k)), "answer sheets marked with Haiku");
   ok(keys.some((k) => /^recheck:claude-sonnet/.test(k)), "doubtful answers re-checked with Sonnet");
   ok(!keys.some((k) => /^marking:claude-(opus|sonnet)/.test(k)), "no sheet marked with a pricier model in mixed mode");
@@ -624,6 +624,18 @@ section("Mixed models: routing, second check, cost meter");
   }
   const u2 = (await call("GET", "/settings/ai/usage", { token: admin })).data;
   ok(u2.items.some((i) => i.task === "marking" && /sonnet/.test(i.model)), "marking now uses Sonnet");
+  // Budget: Sonnet reads papers, Haiku marks, no second check; unsure answers are flagged for the teacher.
+  const bud = await expect("admin switches to Budget", 200, "PUT", "/settings/ai/mode", { token: admin, body: { mode: "budget" } });
+  ok(/sonnet/.test(bud.data.models.paper) && /haiku/.test(bud.data.models.marking) && bud.data.models.recheck === null, "Budget mode: Sonnet reads papers, Haiku marks, no second check");
+  const MOCK_ = process.env.MOCK_URL ?? "http://localhost:4999";
+  await fetch(MOCK_ + "/__mode", { method: "POST", body: JSON.stringify({ lowConfidence: true }) });
+  const rechecks = async () => (await call("GET", "/settings/ai/usage", { token: admin })).data.items.filter((i) => i.task === "recheck").reduce((t, i) => t + i.calls, 0);
+  const before = await rechecks();
+  await expect("re-mark in Budget mode", 200, "POST", `/tests/${test}/evaluate`, { token: teacher, body: { attempt_ids: [target.id] } });
+  let bd; for (let i = 0; i < 200; i++) { bd = (await call("GET", `/attempts/${target.id}`, { token: teacher })).data; if (bd.status !== "evaluating") break; await sleep(300); }
+  await fetch(MOCK_ + "/__mode", { method: "POST", body: JSON.stringify({ lowConfidence: false }) });
+  ok(bd.status === "evaluated" && bd.evaluation.questions.every((q) => !q.second_check) && (await rechecks()) === before, "Budget mode pays for no second check");
+  ok(bd.evaluation.questions.some((q) => q.needs_review) && bd.evaluation.questions.every((q) => q.confidence !== "low" || q.needs_review), "…and flags unsure answers for the teacher instead");
   await expect("back to mixed", 200, "PUT", "/settings/ai/mode", { token: admin, body: { mode: "mixed" } });
   ok(!(await call("GET", "/settings/ai/usage", { token: otherAdmin })).data.items.length, "other institute sees no usage of ours");
 }
@@ -844,7 +856,7 @@ section("Credits: platform key, monthly free credits, charges, refunds");
   const waitMarked = async () => { for (let i = 0; i < 100; i++) { const d = (await call("GET", `/tests/${ct}`, { token: c })).data; if (!d.attempts.some((a) => a.status === "evaluating")) return d; await sleep(300); } };
   await waitMarked();
   cr = (await call("GET", "/credits", { token: c })).data;
-  ok(cr.prices.mark_sheet === 1 && cr.mark_by_mode.mixed === 1 && cr.mark_by_mode.sonnet === 5 && cr.mark_by_mode.opus === 10, `marking prices per mode ${JSON.stringify(cr.mark_by_mode)}`);
+  ok(cr.prices.mark_sheet === 1 && cr.mark_by_mode.mixed === 1 && cr.mark_by_mode.budget === 0.5 && cr.mark_by_mode.sonnet === 5 && cr.mark_by_mode.opus === 10, `marking prices per mode ${JSON.stringify(cr.mark_by_mode)}`);
   await expect("switch to Opus for everything", 200, "PUT", "/settings/ai/mode", { token: c, body: { mode: "opus" } });
   ok((await call("GET", "/credits", { token: c })).data.prices.mark_sheet === 10, "on Opus a sheet costs 10 credits");
   await expect("mark one sheet on Opus", 200, "POST", `/tests/${ct}/evaluate`, { token: c, body: { attempt_ids: [cd.attempts[1].id] } });

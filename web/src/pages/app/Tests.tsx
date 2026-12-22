@@ -327,6 +327,9 @@ export function TestDetail() {
   const nav = useNavigate();
   const toast = useToast();
   const setMsg = (m: string) => toast.success(m);
+  // Fix-it practice costs AI per student, so it's a choice (remembered in this browser). It can be created later too.
+  const [fixIt, setFixIt] = useState(() => { try { return localStorage.getItem("vedavidya_fixit") === "on"; } catch { return false; } });
+  const chooseFixIt = (on: boolean) => { setFixIt(on); try { localStorage.setItem("vedavidya_fixit", on ? "on" : "off"); } catch { /* not remembered */ } };
   const [err, setErrText] = useState<string | null>(null);
   const setErr = (e: string | null) => { setErrText(e); if (e) toast.error(e); };
   const wasBusy = useRef(false);
@@ -379,10 +382,12 @@ export function TestDetail() {
       t.reload(true);
     } catch (e) { setErr((e as Error).message); }
   };
+  const fixItChoice = <label className="small row" style={{ gap: 6, cursor: "pointer" }}><input type="checkbox" checked={fixIt} disabled={DEMO} onChange={(e) => chooseFixIt(e.target.checked)} />
+    Also make Fix-it practice for each student</label>;
   const publish = async (publish: boolean) => {
     if (publish && toCheck && !confirm(`${toCheck} answer${toCheck > 1 ? "s" : ""} on ${sheetsToCheck} sheet${sheetsToCheck > 1 ? "s" : ""} still need your check. Publish anyway?`)) return;
     let r: { practice_queued: number };
-    try { r = await api<{ practice_queued: number }>(`/tests/${d.id}/publish`, { body: { publish } }); }
+    try { r = await api<{ practice_queued: number }>(`/tests/${d.id}/publish`, { body: { publish, practice: fixIt } }); }
     catch (e) { setErr((e as Error).message); return; }
     setMsg(publish ? `Results published. Students see them when they log in, and parent links are active.${r.practice_queued ? ` Fix-it practice is being prepared for ${r.practice_queued} student${r.practice_queued === 1 ? "" : "s"}.` : ""}` : "Results hidden from students.");
     ins.reload(true);
@@ -489,6 +494,7 @@ export function TestDetail() {
         <span className="grow"><b>{d.results_published ? "Done" : `Step ${stepN} of 4`}:</b> {next.text}</span>
         {next.action && <button className={`btn btn-sm ${next.action.primary ? "btn-primary" : "btn-ghost"}`} onClick={next.action.run}>{next.action.label}</button>}
         {next.action?.label.startsWith("✦ Mark") && !d.paper_problem && <CreditLine action="mark_sheet" units={toEvaluate} />}
+        {!showSteps && next.action?.label === "Publish results" && fixItChoice}
         <button className="btn-link small" onClick={() => setShowSteps(!showSteps)} aria-expanded={showSteps}>{showSteps ? "Hide steps" : "All steps"}</button>
       </div>
       {showSteps && <div className="card card-pad steps" style={{ marginBottom: 16 }}>
@@ -526,7 +532,8 @@ export function TestDetail() {
               {!DEMO && <button className="btn btn-ghost btn-sm" onClick={() => publish(false)}>Unpublish</button>}
             </> : <>
               <button className={`btn ${scored.length ? "btn-primary" : "btn-ghost"}`} disabled={!scored.length || DEMO} onClick={() => publish(true)}>Publish results</button>
-              <span className="small muted">Students see marks and feedback; each one gets personal Fix-it practice.</span>
+              {fixItChoice}
+              <span className="small muted">Students see marks and feedback. {fixIt ? "Fix-it practice uses extra AI (about ₹5–8 per student who lost marks), on top of marking." : "No practice is made now; you can create it later on this page."}</span>
             </>}
           </div>
         </Step>

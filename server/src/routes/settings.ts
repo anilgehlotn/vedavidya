@@ -4,7 +4,7 @@ import { z } from "zod";
 import { all, one, run } from "../db.js";
 import { adminOnly, staff } from "../auth.js";
 import { encrypt, decrypt } from "../secrets.js";
-import { verifyKey, forgetClients, aiModeOf, AI_MODES, PRICES, PLATFORM_KEY, type AiMode } from "../ai/claude.js";
+import { verifyKey, forgetClients, aiModeOf, AI_MODES, AI_MODE_IDS, PRICES, PLATFORM_KEY, type AiMode } from "../ai/claude.js";
 import { ACTION_LABEL, balance, history, modeMultipliers, orgPrices, prices } from "../lib/credits.js";
 import { rateLimit } from "../ratelimit.js";
 
@@ -52,9 +52,9 @@ settingsRoutes.delete("/settings/ai", adminOnly, (req, res) => {
   res.json(status(req.user!.org_id));
 });
 
-// Which models the institute uses: "mixed" (recommended), or one model for everything.
+// Which models the institute uses: "mixed" (recommended), "budget" (no second check), or one model for everything.
 settingsRoutes.put("/settings/ai/mode", adminOnly, (req, res) => {
-  const { mode } = z.object({ mode: z.enum(["mixed", "sonnet", "opus"]) }).parse(req.body);
+  const { mode } = z.object({ mode: z.enum(AI_MODE_IDS) }).parse(req.body);
   run("UPDATE orgs SET ai_mode = ? WHERE id = ?", mode satisfies AiMode, req.user!.org_id);
   res.json(status(req.user!.org_id));
 });

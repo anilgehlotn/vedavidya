@@ -81,7 +81,7 @@ try {
   await p.getByText("What things cost").click();
   ok(await visible(p.getByText(/per sheet of up to 8 pages/)), "price list opens");
   const modes = p.locator(".mode-opt");
-  ok(/1 credit per sheet/.test(await modes.nth(0).innerText()) && /5 credits per sheet/.test(await modes.nth(1).innerText()) && /10 credits per sheet/.test(await modes.nth(2).innerText()),
+  ok(/1 credit per sheet/.test(await modes.nth(0).innerText()) && /0\.5 credits per sheet/.test(await modes.nth(1).innerText()) && /5 credits per sheet/.test(await modes.nth(2).innerText()) && /10 credits per sheet/.test(await modes.nth(3).innerText()),
     "marking quality options show credits per sheet");
   await shot(p, "settings-credits");
 
@@ -141,6 +141,27 @@ try {
   ok(await visible(card.locator(".error-box")), `a duplicate course name shows an error (${await card.locator(".error-box").first().innerText().catch(() => "none")})`);
   await shot(p, "courses");
 
+  log("▸ Publishing with or without Fix-it practice, and the Budget mode");
+  {
+    const f = await pageAs(admin);
+    await f.goto(`${BASE}/app/tests/${test}`);
+    await f.getByRole("button", { name: "All steps" }).click();
+    const box = f.getByLabel("Also make Fix-it practice for each student");
+    ok(await visible(box) && !(await box.isChecked()), "publishing offers Fix-it practice, off by default (it costs extra)");
+    await box.check(); await f.reload(); await f.getByRole("button", { name: "All steps" }).click();
+    ok(await visible(box) && await box.isChecked(), "the choice is remembered");
+    await box.uncheck();
+    const sent = f.waitForRequest((r) => /\/publish$/.test(r.url()) && r.method() === "POST");
+    f.on("dialog", (d) => d.accept());
+    await f.getByRole("button", { name: "Publish results" }).last().click();
+    ok((await sent).postDataJSON().practice === false, "publishing without practice asks for none");
+    await f.getByRole("button", { name: "Unpublish" }).waitFor({ timeout: 8000 });
+    ok((await call("GET", `/tests/${test}/insights`, { token: admin })).data.practice.students === 0, "results are out and no practice was made (no AI spent)");
+    await call("POST", `/tests/${test}/publish`, { token: admin, body: { publish: false } });
+    await f.goto(`${BASE}/app/settings`);
+    ok(await visible(f.getByText("Budget", { exact: true })), "Settings offers the Budget mode");
+    await f.context().close();
+  }
   log("▸ Teacher note when changing AI marks");
   const att = td.attempts[0];
   const ev = (await call("GET", `/attempts/${att.id}`, { token: admin })).data;

@@ -273,16 +273,17 @@ export function Settings() {
   );
 }
 
-type AiMode = "mixed" | "sonnet" | "opus";
+type AiMode = "mixed" | "budget" | "sonnet" | "opus";
 interface AiStatus { demo: boolean; configured: boolean; own_key: boolean; platform_available: boolean; hint: string | null; mode: AiMode; models: Record<string, string | null> }
 interface AiUsage { month: string; total_usd: number; sheets_marked: number; usd_per_sheet: number | null; items: { task: string; label: string; model: string; calls: number; usd: number }[] }
-const INR = 85; // approximate rupees per US dollar, for the estimate only
+const INR = 95; // approximate rupees per US dollar, for the estimate only
 const inr = (usd: number) => `₹${(usd * INR).toLocaleString("en-IN", { maximumFractionDigits: usd * INR < 10 ? 2 : 0 })}`;
 const MODEL_NAME = (id: string | null) => (!id ? "off" : /haiku/.test(id) ? "Haiku" : /sonnet/.test(id) ? "Sonnet" : /opus/.test(id) ? "Opus" : id);
 const MODES: { id: AiMode; title: string; desc: string; cost: string }[] = [
-  { id: "mixed", title: "Mixed (recommended)", desc: "Opus reads papers and writes answer keys, Haiku marks every sheet, Sonnet re-checks doubtful answers.", cost: "≈ ₹0.5–1 per sheet" },
-  { id: "sonnet", title: "Sonnet for everything", desc: "Stronger marking on every answer. No second check.", cost: "≈ ₹5 per sheet" },
-  { id: "opus", title: "Opus for everything", desc: "Most capable model everywhere. For board pre-tests and important exams.", cost: "≈ ₹11 per sheet" },
+  { id: "mixed", title: "Mixed (recommended)", desc: "Haiku marks every sheet, Sonnet 5.6 reads papers and re-checks doubtful answers. Marking is capped at ₹10 per student for up to 4 pages.", cost: "max ₹10 per sheet" },
+  { id: "budget", title: "Budget", desc: "Lowest cost. Haiku marks every sheet, Sonnet reads papers. No second check: answers the AI isn't sure of are flagged for you to check.", cost: "≈ ₹1–2 per sheet" },
+  { id: "sonnet", title: "Sonnet for everything", desc: "Stronger marking on every answer. No second check.", cost: "≈ ₹10–25 per sheet" },
+  { id: "opus", title: "Opus for everything", desc: "Most capable model everywhere. For board pre-tests and important exams.", cost: "≈ ₹20–50 per sheet" },
 ];
 
 /** Which models the institute uses, and this month's estimated AI bill. */
@@ -329,7 +330,7 @@ function AiModeCard({ isAdmin, status, onChange }: { isAdmin: boolean; status: A
             </table></div>
           </>
         )}
-        <p className="small muted" style={{ marginTop: 8 }}>An estimate from token counts at list prices (≈ ₹{INR} per $). Your exact bill is in the Anthropic Console.</p>
+        <p className="small muted" style={{ marginTop: 8 }}>Per-sheet prices above are rough: long papers and many pages cost more. Reading a question paper is a separate cost, once per paper. The table is an estimate from token counts at list prices (≈ ₹{INR} per $). Your exact bill is in the Anthropic Console.</p>
       </div>
     </div>
   );

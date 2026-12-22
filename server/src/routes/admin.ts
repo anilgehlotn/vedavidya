@@ -103,7 +103,7 @@ adminRoutes.put("/admin/settings", superAdmin, (req, res) => {
   const b = z.object({
     prices: z.object(Object.fromEntries(Object.keys(DEFAULT_PRICES).map((k) => [k, price.optional()])) as Record<CreditAction, z.ZodOptional<typeof price>>).optional(),
     monthly_free: z.number().min(0).max(1_000_000).optional(),
-    mode_multipliers: z.object({ mixed: z.number().min(0).max(100).optional(), sonnet: z.number().min(0).max(100).optional(), opus: z.number().min(0).max(100).optional() }).optional(),
+    mode_multipliers: z.object({ mixed: z.number().min(0).max(100).optional(), budget: z.number().min(0).max(100).optional(), sonnet: z.number().min(0).max(100).optional(), opus: z.number().min(0).max(100).optional() }).optional(),
   }).parse(req.body);
   setPlatformSettings(b as never);
   res.json({ prices: prices(), mode_multipliers: modeMultipliers(), monthly_free: platformMonthlyFree() });

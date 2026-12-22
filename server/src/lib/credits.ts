@@ -26,8 +26,8 @@ export const ACTION_LABEL: Record<CreditAction, string> = {
 export const DEFAULT_MONTHLY_FREE = 300;
 
 /** Marking costs more when an institute picks stronger models (Settings → Marking quality): roughly what the AI costs us. */
-export type Mode = "mixed" | "sonnet" | "opus";
-export const DEFAULT_MODE_MULTIPLIERS: Record<Mode, number> = { mixed: 1, sonnet: 5, opus: 10 };
+export type Mode = "mixed" | "budget" | "sonnet" | "opus";
+export const DEFAULT_MODE_MULTIPLIERS: Record<Mode, number> = { mixed: 1, budget: 0.5, sonnet: 5, opus: 10 };
 
 /** Thrown when an institute can't pay for an AI action. Shown to the user as is (HTTP 402). */
 export class CreditError extends PermanentError { constructor(message: string) { super(message, "NO_CREDITS", { status: 402 }); } }
@@ -41,7 +41,7 @@ export function modeMultipliers(): Record<Mode, number> {
 }
 const modeOf = (orgId: string): Mode => {
   const m = one<{ ai_mode: string | null }>("SELECT ai_mode FROM orgs WHERE id = ?", orgId)?.ai_mode;
-  return m === "sonnet" || m === "opus" ? m : "mixed";
+  return m === "budget" || m === "sonnet" || m === "opus" ? m : "mixed";
 };
 export const platformMonthlyFree = () => Number(setting("monthly_free") ?? DEFAULT_MONTHLY_FREE);
 export function setPlatformSettings(p: { prices?: Partial<Record<CreditAction, number>>; monthly_free?: number; mode_multipliers?: Partial<Record<Mode, number>> }) {
@@ -56,7 +56,7 @@ export const orgMonthlyFree = (orgId: string) => {
 
 /**
  * Price of an action for an institute. Marking costs more for very long sheets (+1 per 8 pages over 8)
- * and is multiplied by the institute's marking-quality mode (Mixed ×1, Sonnet ×5, Opus ×10 by default).
+ * and is multiplied by the institute's marking-quality mode (Mixed ×1, Budget ×0.5, Sonnet ×5, Opus ×10 by default).
  */
 export function priceOf(orgId: string, action: CreditAction, units = 1, pages = 0) {
   const base = prices()[action];

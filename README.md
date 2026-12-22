@@ -100,6 +100,7 @@ scripts/run-all.sh
 ```
 
 It runs, in order: typecheck and build; `scripts/unit-sheetmap.ts` (grouping scanned pages into students);
+`scripts/unit-recheck.mts` (which answers get a second check, which pages are sent, how the two markings merge);
 `scripts/unit-jobs.mts` (institutes take turns in the queue and one never takes every slot, "Claude is busy" doesn't use up a
 sheet's tries, slow tries are stopped and their Claude requests cancelled, failures are recorded with stage, code and error ID);
 `scripts/e2e-api.mjs` (about 650 checks over every endpoint, including uploads, marking, credits, institute isolation and cleanup);
@@ -198,13 +199,14 @@ Run `npm audit --omit=dev` before each release.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `CLAUDE_MODEL_STRONG` / `_MID` / `_FAST` | `claude-opus-5-5` / `claude-sonnet-5-5` / `claude-haiku-5-5` | Models behind each tier. Each institute picks Mixed (Opus writes papers and answer keys, Haiku marks, Sonnet re-checks doubtful answers), Sonnet-only or Opus-only in Settings → AI engine |
+| `CLAUDE_MODEL_STRONG` / `_MID` / `_FAST` | `claude-opus-5-5` / `claude-sonnet-5-6` / `claude-haiku-5-5` | Models behind each tier. Each institute picks Mixed (Haiku marks, Sonnet reads papers and re-checks doubtful answers within a cost cap), Budget (Sonnet reads papers, Haiku marks, no second check: unsure answers are flagged for the teacher), Sonnet-only or Opus-only in Settings → AI engine |
 | `JWT_SECRET` | dev value | **Required in production**. Also encrypts stored API keys, so if you change it, re-enter the key |
 | `KEY_SECRET` | `JWT_SECRET` | Optional separate secret for encrypting institutes' own Claude keys. Set it so you can change `JWT_SECRET` (signing everyone out) without re-entering keys; if you change `KEY_SECRET` itself, keys must be re-entered |
 | `ALLOW_SIGNUP` | `true` | Set `false` to stop strangers creating institutes from the login page |
 | `SEED_DEMO` | `true` (Docker) | Creates the public demo institute on first start |
 | `DEMO_RESEED` | empty | `true` replaces an existing demo institute with the current one on start (set once, then remove) |
 | `EVAL_CONCURRENCY` | `16` | Answer sheets marked in parallel. Institutes take turns, so one school's big batch never holds up another's |
+| `MARK_COST_CAP_INR` / `INR_PER_USD` | `10` / `95` | Most that marking one student may cost in Mixed mode for up to 4 pages (longer sheets in proportion), and the rate used. The Sonnet second check only gets what Haiku's marking leaves; answers it can't cover are flagged for the teacher if the AI was unsure |
 | `AI_CONCURRENCY` | `20` | Most Claude requests at once on the platform key. The app also learns your Anthropic rate limit: each "busy" answer lowers the number for a while. Raise it if your Anthropic rate limits are higher (Console → Rate limits) |
 | `AI_CONCURRENCY_OWN_KEY` | `4` | The same, for each institute's own key |
 | `AI_BUSY_PAUSE_MS` | `20000` | Pause on a key after Claude stays busy through all retries |

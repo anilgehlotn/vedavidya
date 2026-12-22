@@ -31,11 +31,13 @@ cd "$ROOT"
 step "typecheck" npm run -s typecheck
 step "web build" npm -w web run -s build
 step "page grouping (unit)" bash -c "cd server && npx tsx ../scripts/unit-sheetmap.ts"
+step "second check (unit)" bash -c "cd server && npx tsx ../scripts/unit-recheck.mts"
 step "job queue (unit)" bash -c "cd server && npx tsx ../scripts/unit-jobs.mts"
 MOCK_FAIL_RATE=0.2 node scripts/mock-claude.mjs >"$WORK/mock.log" 2>&1 & MOCK=$!
 sleep 1
 start fresh; step "API suite" env DATA_DIR="$DATA" node scripts/e2e-api.mjs
 start fresh; step "institute scenario" node scripts/e2e-institute.mjs
+start fresh; step "cost cap per student" node scripts/e2e-cost.mjs
 start fresh; step "several schools at once" env DATA_DIR="$DATA" node scripts/e2e-schools.mjs
 start fresh; R=$(node scripts/e2e-restart.mjs start | tail -1)
 pkill -9 -f "src/index.ts" 2>/dev/null; sleep 1; start; step "restart recovery" node scripts/e2e-restart.mjs check "$R"

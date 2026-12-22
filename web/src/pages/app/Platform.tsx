@@ -6,10 +6,10 @@ import { useToast } from "../../components/toast";
 
 interface OrgRow { id: string; name: string; city: string | null; created_at: string; is_demo: number; own_key: boolean; students: number; used_this_month: number; monthly_free_credits: number | null;
   balance: { free: number; paid: number; total: number; monthly_free: number } | null }
-type Mode = "mixed" | "sonnet" | "opus";
+type Mode = "mixed" | "budget" | "sonnet" | "opus";
 interface PlatformSettings { prices: Record<string, number>; default_prices: Record<string, number>; monthly_free: number; platform_key: boolean;
   mode_multipliers: Record<Mode, number>; default_mode_multipliers: Record<Mode, number> }
-const MODE_LABEL: Record<Mode, string> = { mixed: "Mixed", sonnet: "Sonnet for everything", opus: "Opus for everything" };
+const MODE_LABEL: Record<Mode, string> = { mixed: "Mixed", budget: "Budget", sonnet: "Sonnet for everything", opus: "Opus for everything" };
 interface Backup { file: string; size: number; created_at: string }
 
 const LABEL: Record<string, string> = { paper_import: "Read a question paper", paper_generate: "Generate a paper", mark_sheet: "Mark one answer sheet", practice_set: "Fix-it practice (per student)", reteach_brief: "Re-teach brief", question_assist: "AI help on one question" };

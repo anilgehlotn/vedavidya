@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { all, json, one, run, uid } from "../db.js";
 import { staff, requireRole } from "../auth.js";
-import { evaluateSheet, identifyPages, AiError, aiProblem, modelFor } from "../ai/claude.js";
+import { evaluateSheet, recheckAnswers, identifyPages, AiError, aiModeOf, aiProblem, modelFor, markingCapUsd, spentUsd, recheckTokens, INR_PER_USD } from "../ai/claude.js";
 import sharp from "sharp";
 import { groupPages } from "../lib/sheetmap.js";
 import { CreditError } from "../lib/credits.js";
@@ -18,7 +18,7 @@ import { inOrg, subjectInCourse } from "../lib/scope.js";
 import { charge, priceOf, refund, requireCredits } from "../lib/credits.js";
 import { queuePracticeForTest } from "./practice.js";
 import { ensureSubtopics } from "./papers.js";
-import type { Question, Section, SheetEvaluation } from "../ai/schemas.js";
+import type { Question, Section, SheetEvaluation, SheetRecheck } from "../ai/schemas.js";
 
 export const testRoutes = Router();
 const student = requireRole("student");
@@ -583,7 +583,13 @@ function scoreEvaluation(ev: SheetEvaluation, questions: Question[]) {
 // independently, by a stronger model. Big disagreements are flagged for the teacher. ----
 type CheckedQ = SheetEvaluation["questions"][number] & { second_check?: "agreed" | "changed" | "failed"; first_marks?: number; needs_review?: boolean; check_note?: string };
 
-/** Questions worth a second look: unsure handwriting, partial marks on longer written answers, marks that don't add up, or a total near the pass mark. */
+/** Marking the model itself wasn't sure of: unclear handwriting (any answer), some doubt on an answer worth 2+ marks, or steps that don't add up. */
+const unsure = (qe: SheetEvaluation["questions"][number], q: Question) =>
+  qe.confidence === "low" || (qe.confidence === "medium" && q.marks >= 2)
+  || (!isObjective(q) && qe.steps.length > 0 && Math.abs(qe.steps.reduce((t, st) => t + st.awarded, 0) - qe.marks_awarded) > 0.01);
+
+/** Questions worth a paid second look: unsure ones (above), partial marks on long written answers, and lost marks on
+ *  2+ mark written answers when the total is near the pass mark. Small, clear answers aren't checked twice. */
 export function doubtfulQuestions(ev: SheetEvaluation, questions: Question[]): string[] {
   const byId = new Map(questions.map((q) => [q.id, q]));
   const max = questions.reduce((t, q) => t + q.marks, 0);
@@ -594,30 +600,61 @@ export function doubtfulQuestions(ev: SheetEvaluation, questions: Question[]): s
     const q = byId.get(qe.question_id);
     if (!q) continue;
     const written = !isObjective(q);
-    const stepSum = qe.steps.reduce((t, st) => t + st.awarded, 0);
-    if (qe.confidence !== "high"
+    if (unsure(qe, q)
       || (written && q.marks >= 4 && qe.marks_awarded > 0 && qe.marks_awarded < q.marks)
-      || (written && qe.steps.length > 0 && Math.abs(stepSum - qe.marks_awarded) > 0.01)
-      || (written && nearPass && qe.marks_awarded < q.marks)) ids.push(q.id);
+      || (written && nearPass && q.marks >= 2 && qe.marks_awarded < q.marks)) ids.push(q.id);
   }
   return ids;
 }
 
+/** As many doubtful answers as `budgetUsd` pays for: unclear handwriting first, then the most marks at stake. `maxTokens`
+ *  holds the request to that budget. Null when not even one fits. */
+export function fitSecondCheck(ev: SheetEvaluation, ids: string[], questions: Question[], files: string[], budgetUsd: number) {
+  const conf = new Map(ev.questions.map((q) => [q.question_id, q.confidence]));
+  const byId = new Map(questions.map((q) => [q.id, q]));
+  const ranked = [...ids].sort((a, b) => CONF[conf.get(a) ?? "high"] - CONF[conf.get(b) ?? "high"] || (byId.get(b)?.marks ?? 0) - (byId.get(a)?.marks ?? 0));
+  for (let n = ranked.length; n > 0; n--) {
+    const pick = ranked.slice(0, n), pages = pagesFor(ev, pick, files);
+    const maxTokens = Math.min(64000, recheckTokens(budgetUsd, pages, JSON.stringify(pick.map((id) => byId.get(id))).length));
+    if (maxTokens >= 800 + 1000 * n) return { ids: pick, pages, maxTokens }; // ~1,000 tokens to think about and write up each answer
+  }
+  return null;
+}
+
+/** The pages the second check needs: where each answer ends, the page before it (it may start there), and any page with
+ *  a note on it. Every page when an answer's place isn't known or its handwriting was unclear, or the upload is a PDF. */
+export function pagesFor(ev: SheetEvaluation, ids: string[], files: string[]): { n: number; file: string }[] {
+  const all = files.map((file, i) => ({ n: i + 1, file }));
+  if (files.some((f) => /\.pdf$/i.test(f))) return all; // an old PDF upload is one file with many pages
+  const want = new Set<number>();
+  for (const qe of ev.questions.filter((q) => ids.includes(q.question_id))) {
+    const page = Math.round(qe.location?.page ?? 0);
+    if (page < 1 || page > files.length || qe.confidence === "low" || !qe.attempted) return all;
+    want.add(page); want.add(page - 1);
+    for (const n of qe.annotations ?? []) want.add(Math.round(n.page));
+  }
+  return all.filter((p) => want.has(p.n));
+}
+
 /** Merges the second marking into the first. Returns how many answers now need the teacher. */
-export function mergeSecondCheck(ev: SheetEvaluation, second: SheetEvaluation | null, ids: string[], questions: Question[]) {
+export function mergeSecondCheck(ev: SheetEvaluation, second: SheetRecheck | null, ids: string[], questions: Question[]) {
   const byId = new Map(questions.map((q) => [q.id, q]));
   const again = new Map((second?.questions ?? []).map((q) => [q.question_id, q]));
   ev.questions = ev.questions.map((qe0) => {
     const qe = qe0 as CheckedQ;
     const q = byId.get(qe.question_id);
     if (!q || !ids.includes(qe.question_id)) return qe;
-    const b = again.get(qe.question_id) as CheckedQ | undefined;
+    const b = again.get(qe.question_id);
     if (!b) return { ...qe, second_check: "failed", needs_review: true, check_note: "The second check didn't finish. Please check this answer." } as CheckedQ;
+    // The second check didn't find an answer the first one marked: never take those marks away without the teacher.
+    if (qe.attempted && !b.attempted) return { ...qe, second_check: "failed", needs_review: true, check_note: "The second check couldn't find this answer. Please check it." } as CheckedQ;
     const gap = Math.abs(qe.marks_awarded - b.marks_awarded);
     if (gap <= Math.max(0.5, q.marks * 0.1)) return { ...qe, second_check: "agreed", needs_review: qe.confidence === "low" && b.confidence === "low" } as CheckedQ;
     // They disagree: trust the stronger model, keep the first mark for the teacher to see.
     const big = gap >= Math.max(1, q.marks * 0.25) || b.confidence === "low";
-    return { ...b, second_check: "changed", first_marks: qe.marks_awarded, needs_review: big,
+    // Its marks and reasons replace the first ones; what was written and where stays. The red note is rewritten to match.
+    const notes = b.marks_awarded >= q.marks || !b.mistake_note ? [] : (qe.annotations ?? []).filter((n) => n.mark !== "tick").slice(0, 1).map((n) => ({ ...n, text: b.mistake_note }));
+    return { ...qe, ...b, annotations: notes, second_check: "changed", first_marks: qe.marks_awarded, needs_review: big,
       check_note: big ? `Two AI checks disagreed (${qe.marks_awarded} vs ${b.marks_awarded} of ${q.marks}). Please check.` : "" } as CheckedQ;
   });
   return ev.questions.filter((q) => (q as CheckedQ).needs_review).length;
@@ -631,7 +668,7 @@ async function gradeInChunks(orgId: string, paper: Paper, files: string[], size:
   const parts: SheetEvaluation[] = [];
   for (let start = 0; start < files.length; start += Math.max(1, size - 1)) {
     const slice = files.slice(start, start + size);
-    const part = await evaluateSheet(orgId, paper, slice, "marking", { first: start + 1, total: files.length });
+    const part = await evaluateSheet(orgId, paper, slice, { first: start + 1, total: files.length });
     if (!Array.isArray(part?.questions)) throw new AiError("Claude's answer couldn't be read. Please try again.", true, false, "AI_BAD_OUTPUT");
     parts.push(part);
     if (start + size >= files.length) break;
@@ -698,13 +735,15 @@ async function runEvaluation(attemptId: string) {
     stage(files.length > WHOLE_SHEET_PAGES ? `marking with AI in parts (${files.length} pages)` : `marking with AI (${files.length} page${files.length > 1 ? "s" : ""})`);
     // D6: one request per sheet; long sheets (over 12 pages) are marked in chunks, and a sheet whose answers come
     // back mostly low-confidence is marked again in smaller chunks, keeping the surer result for each question.
+    const capped = ["mixed", "budget"].includes(aiModeOf(t.org_id)); // cost cap per student; the one-model modes are a deliberate, dearer choice
     let ev: SheetEvaluation, grading: "whole" | "chunked" | "whole+chunked";
     if (files.length > WHOLE_SHEET_PAGES) { ev = await gradeInChunks(t.org_id, paper!, files, CHUNK_PAGES); grading = "chunked"; }
     else {
-      ev = await evaluateSheet(t.org_id, paper!, files, "marking");
+      ev = await evaluateSheet(t.org_id, paper!, files);
       if (!Array.isArray(ev?.questions)) throw new AiError("Claude's answer couldn't be read. Please try again.", true, false, "AI_BAD_OUTPUT");
       const tried = ev.questions.filter((q) => q.attempted);
-      if (files.length >= 2 && tried.length && tried.filter((q) => q.confidence === "low").length / tried.length >= 0.5) {
+      if (files.length >= 2 && tried.length && tried.filter((q) => q.confidence === "low").length / tried.length >= 0.5
+        && (!capped || spentUsd() * 3 <= markingCapUsd(files.length) * 0.7)) { // marking in parts costs about twice the first marking
         stage("marking again in parts (handwriting was unclear)");
         const again = await gradeInChunks(t.org_id, paper!, files, Math.max(1, Math.ceil(files.length / 2)));
         ev = preferSurer(ev, again); grading = "whole+chunked";
@@ -718,15 +757,34 @@ async function runEvaluation(attemptId: string) {
     // Unsure answers are always flagged; in mixed mode doubtful ones are also marked again by a stronger model.
     for (const qe of ev.questions as CheckedQ[]) if (qe.confidence === "low") { qe.needs_review = true; qe.check_note = "Handwriting was hard to read. Please check."; }
     const doubtful = modelFor(t.org_id, "recheck") ? doubtfulQuestions(ev, questions) : [];
-    if (doubtful.length) {
+    // Budget mode has no second check: every answer the model wasn't sure of goes to the teacher instead.
+    if (aiModeOf(t.org_id) === "budget") for (const qe of ev.questions as CheckedQ[]) {
+      const q = questions.find((x) => x.id === qe.question_id);
+      if (q && !qe.needs_review && unsure(qe, q)) { qe.needs_review = true; qe.check_note = "The AI wasn't fully sure about this answer. Please check."; }
+    }
+    const fit = doubtful.length ? fitSecondCheck(ev, doubtful, questions, files, markingCapUsd(files.length) - spentUsd()) : null;
+    // Doubtful answers beyond the cost cap aren't checked twice; the ones the AI was unsure of go to the teacher.
+    for (const qe of ev.questions as CheckedQ[]) {
+      const q = questions.find((x) => x.id === qe.question_id);
+      if (q && doubtful.includes(q.id) && !fit?.ids.includes(q.id) && !qe.needs_review && unsure(qe, q)) { qe.needs_review = true; qe.check_note = "The AI wasn't fully sure about this answer. Please check."; }
+    }
+    if (fit) {
+      const doubtful = fit.ids;
       stage(`second check of ${doubtful.length} doubtful answer${doubtful.length > 1 ? "s" : ""}`);
       const subset = { ...paper!, sections: paper!.sections.map((sec) => ({ ...sec, questions: sec.questions.filter((q) => doubtful.includes(q.id)) })).filter((sec) => sec.questions.length) };
-      let second: SheetEvaluation | null = null;
-      try { second = await evaluateSheet(t.org_id, subset, files, "recheck"); if (second?.questions) scoreEvaluation(second, questions); }
+      let second: SheetRecheck | null = null;
+      try {
+        second = await recheckAnswers(t.org_id, subset, fit.pages, files.length, fit.maxTokens);
+        for (const b of second.questions) { // same limits as the first marking
+          const q = questions.find((x) => x.id === b.question_id);
+          if (q) b.marks_awarded = Math.max(-q.negative_marks, Math.min(q.marks, b.marks_awarded));
+        }
+      }
       // The second check only improves the result: if it fails, the first marking stands (and the reason is logged).
       catch (e) { if ((e as AiError)?.code === "JOB_TIMEOUT") throw e; log.warn("marking.second_check_failed", { attempt: attemptId, code: (e as AiError)?.code, message: (e as Error)?.message }); }
       mergeSecondCheck(ev, second, doubtful, questions);
     }
+    log.info("marking.cost", { attempt: attemptId, org: t.org_id, inr: Math.round(spentUsd() * INR_PER_USD * 100) / 100, cap_inr: Math.round(markingCapUsd(files.length) * INR_PER_USD * 100) / 100, pages: files.length, doubtful: doubtful.length, checked: fit?.ids.length ?? 0 });
     const score = scoreEvaluation(ev, questions);
     // Keep what the AI gave (and which model), so later teacher changes can be compared with it.
     for (const qe of ev.questions as (CheckedQ & { ai_marks?: number })[]) qe.ai_marks = qe.marks_awarded;
