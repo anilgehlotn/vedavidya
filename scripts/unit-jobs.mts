@@ -66,6 +66,13 @@ registerJob<{ org: string }>("t_cap", { concurrency: 8, run: async ({ org }) => 
 } });
 for (let i = 0; i < 20; i++) enqueueJob("t_cap", { org: "C" }, { orgId: "org_c" });
 
+// 8. The server went down on a job's last try: it isn't started (and paid for) again; one with tries left is.
+let crashRan = 0; let crashMsg = "";
+registerJob<{ n: number }>("t_crash", { concurrency: 1, run: async () => { crashRan++; }, onFail: (_p, msg) => { crashMsg = msg; } });
+const crash1 = enqueueJob("t_crash", { n: 1 }, { orgId: "org_a" }), crash2 = enqueueJob("t_crash", { n: 2 }, { orgId: "org_a" });
+run("UPDATE jobs SET status = 'processing', attempts = 3 WHERE id = ?", crash1);
+run("UPDATE jobs SET status = 'processing', attempts = 1 WHERE id = ?", crash2);
+
 startJobs();
 await sleep(30);
 enqueueJob("t_cap", { org: "D" }, { orgId: "org_d" });
@@ -94,6 +101,9 @@ const logged = one<{ code: string; ref: string; job_id: string; org_id: string; 
 ok(logged?.code === "PAGE_MISSING" && logged.job_id === stageId && logged.org_id === "org_b" && /sheet att_x · stage: reading the pages · try 1 of 3/.test(logged.ref) && /PermanentError|page 2/.test(logged.detail),
   `error log row: code, job, institute, "what · stage · try", stack (${logged?.ref})`);
 for (let i = 0; i < 100 && (activeC > 0 || !dStartedWhileCBusy); i++) await sleep(20);
+for (let i = 0; i < 40 && status(crash2).status !== "completed"; i++) await sleep(50);
+ok(status(crash1).status === "failed" && crashRan === 1 && /stopped 3 times.*ref E-/.test(crashMsg), `no endless paid restarts after a crash (${status(crash1).status}, ran ${crashRan}: ${crashMsg})`);
+ok(status(crash2).status === "completed", "an interrupted job with tries left is finished after the restart");
 ok(peakC === 7, `one school used at most 7 of 8 slots (${peakC})`);
 ok(dStartedWhileCBusy, "a second school's job started while the first still had work running");
 console.log(fail ? `✗ ${fail} job-queue checks failed` : `✓ ${pass} job-queue checks passed`);

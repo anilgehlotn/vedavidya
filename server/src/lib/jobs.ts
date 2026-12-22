@@ -125,6 +125,7 @@ async function execute(def: JobType<any>, job: JobRow) {
   try {
     const result = await Promise.race([jobStore.run(ctx, () => def.run(payload, job)), timedOut]);
     run("UPDATE jobs SET status = 'completed', result = ?, last_error = NULL, finished_at = CURRENT_TIMESTAMP WHERE id = ?", JSON.stringify(result ?? null), job.id);
+    afterJob?.();
     log.info("job.done", { job: job.id, type: job.type, org: job.org_id, try: job.attempts, ms: Date.now() - started });
   } catch (e) {
     const message = (e instanceof Error ? e.message : String(e)).slice(0, 2000);
@@ -177,11 +178,25 @@ function tick() {
   } finally { ticking = false; }
 }
 
+/** Called when a job has finished: its result may have been paid for, so it is saved to cloud storage at once. */
+let afterJob: (() => void) | null = null;
+export const onJobDone = (fn: () => void) => { afterJob = fn; };
+
 let started = false;
 /** Starts the worker loop. Jobs interrupted by a restart are queued again. */
 export function startJobs() {
   if (started) return;
   started = true;
+  // A job the server went down on, on its last try, isn't started again: if the job itself is what brings the server
+  // down, that would repeat (and pay the AI) without end.
+  for (const job of all<JobRow & { stage: string | null }>("SELECT * FROM jobs WHERE status = 'processing' AND attempts >= max_attempts")) {
+    const def = types.get(job.type), payload = json<any>(job.payload, {});
+    const message = `The server stopped ${job.attempts} times while working on this, so it wasn't tried again`;
+    const info: FailureInfo = { code: "INTERRUPTED", stage: job.stage, errorId: null, busy: false, message };
+    info.errorId = recordError({ source: "job", code: info.code, message, jobId: job.id, orgId: job.org_id, route: job.type, ref: [def?.describe?.(payload), job.stage && `stage: ${job.stage}`].filter(Boolean).join(" · ") });
+    run("UPDATE jobs SET status = 'failed', last_error = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?", `[${info.code}] ${message} (ref ${info.errorId})`, job.id);
+    try { def?.onFail?.(payload, `${message} · ref ${info.errorId}`, job, info); } catch (err) { recordError({ source: "job", code: "INTERNAL", message: `${job.type} onFail failed`, error: err, jobId: job.id, orgId: job.org_id }); }
+  }
   const r = run("UPDATE jobs SET status = 'queued', run_at = ? WHERE status = 'processing'", new Date().toISOString());
   if (r.changes) console.log(`Resuming ${r.changes} interrupted job(s)`);
   setInterval(tick, 500).unref();

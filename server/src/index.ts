@@ -19,11 +19,11 @@ import { reportRoutes } from "./routes/reports.js";
 import { sendReportRoutes } from "./routes/sendreports.js";
 import { uploadRoutes, cleanStaleUploads } from "./routes/uploads.js";
 import { adminRoutes } from "./routes/admin.js";
-import { startJobs } from "./lib/jobs.js";
+import { onJobDone, startJobs } from "./lib/jobs.js";
 import { one, STORAGE_PERSISTENT, DATA_DIR } from "./db.js";
 import { scheduleBackups } from "./lib/backup.js";
 import { CLOUD, CLOUD_PROBLEM } from "./lib/cloud.js";
-import { cloudReady, finalSave, takeOver } from "./lib/cloudsync.js";
+import { cloudReady, finalSave, saveToCloud, takeOver } from "./lib/cloudsync.js";
 import { FileProblem } from "./lib/files.js";
 import { CreditError } from "./lib/credits.js";
 import { log, newRequestId, pruneErrors, recordError } from "./lib/log.js";
@@ -139,7 +139,7 @@ if (fs.existsSync(webDist)) {
 }
 
 const startWork = () => { recoverPaperJobs(); recoverEvaluations(); recoverPractice(); startJobs(); };
-if (!CLOUD) startWork();
+if (!CLOUD) startWork(); else onJobDone(() => void saveToCloud());
 scheduleBackups();
 cleanStaleUploads();
 setInterval(cleanStaleUploads, 3600_000).unref();

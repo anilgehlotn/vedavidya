@@ -12,7 +12,7 @@ import { log, recordError } from "./log.js";
 const GAP = Number(process.env.CLOUD_SAVE_SECONDS ?? 10) * 1000;
 const me = crypto.randomBytes(8).toString("hex");
 const changes = () => one<{ n: number }>("SELECT total_changes() n")!.n;
-let saved = -1, owner = false, replaced = false, busy: Promise<void> | null = null, nextAt = 0, day = "", lastRecorded = 0;
+let saved = -1, owner = false, replaced = false, busy: Promise<void> | null = null, nextAt = 0, again = false, day = "", lastRecorded = 0;
 export const cloudStatus = { last_saved: null as string | null, error: null as string | null };
 
 async function save() {
@@ -34,14 +34,14 @@ async function save() {
 /** Saves now if anything changed since the last save (one save at a time). */
 export function saveToCloud(): Promise<void> {
   if (!CLOUD || !owner || replaced) return Promise.resolve();
-  if (busy) return busy;
+  if (busy) { again = true; return busy; }
   if (changes() === saved) return Promise.resolve();
   const start = Date.now();
   busy = save().catch((e) => {
     cloudStatus.error = (e as Error).message;
     log.error("cloud.save_failed", { message: cloudStatus.error });
     if (Date.now() - lastRecorded > 3600_000) { lastRecorded = Date.now(); recordError({ source: "process", code: "CLOUD_SAVE_FAILED", message: cloudStatus.error, error: e }); }
-  }).finally(() => { busy = null; nextAt = Date.now() + Math.max(GAP, (Date.now() - start) * 10); }); // big databases are saved less often
+  }).finally(() => { busy = null; if (again) { again = false; nextAt = 0; return; } nextAt = Date.now() + Math.max(GAP, (Date.now() - start) * 10); }); // big databases are saved less often
   return busy;
 }
 

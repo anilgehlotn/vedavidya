@@ -117,7 +117,7 @@ paperRoutes.post("/papers/generate", staff, aiPaperLimit, (req, res) => {
   run(`INSERT INTO question_papers (id, org_id, title, subject, board, class_level, language, duration_min, status, created_by, source)
        VALUES (?,?,?,?,?,?,?,?, 'generating', ?, 'generated')`,
     id, req.user!.org_id, `${spec.subject} - ${spec.class_level}`, spec.subject, spec.board, spec.class_level, spec.language, spec.duration_min, req.user!.id);
-  enqueueJob("generate_paper", { paper_id: id, org_id: req.user!.org_id, spec, charge_ref: chargeRef }, { orgId: req.user!.org_id, dedupeKey: `paper:${id}` });
+  enqueueJob("generate_paper", { paper_id: id, org_id: req.user!.org_id, spec, charge_ref: chargeRef }, { orgId: req.user!.org_id, dedupeKey: `paper:${id}`, maxAttempts: 2 });
   res.json({ id });
 });
 
@@ -171,7 +171,7 @@ paperRoutes.post("/papers/import", staff, aiPaperLimit, wrap(async (req, res) =>
   const paperDoc = await createDocument({ orgId: user.org_id, userId: user.id, purpose: "paper", uploads: paperUps, paperId: id, process: false });
   const keyDoc = keyUps.length ? await createDocument({ orgId: user.org_id, userId: user.id, purpose: "answer_key", uploads: keyUps, paperId: id, process: false }) : null;
   enqueueJob("import_paper", { paper_id: id, org_id: user.org_id, paper_doc: paperDoc, key_doc: keyDoc, meta: { ...b, key_mode: b.key_mode } satisfies ImportMeta, charge_ref: chargeRef },
-    { orgId: user.org_id, dedupeKey: `paper:${id}` });
+    { orgId: user.org_id, dedupeKey: `paper:${id}`, maxAttempts: 2 });
   res.json({ id });
 }));
 
