@@ -167,6 +167,32 @@ try {
   const ev = (await call("GET", `/attempts/${att.id}`, { token: admin })).data;
   const q = ev.evaluation.questions[0];
   const newMarks = q.marks_awarded >= q.max_marks ? q.max_marks - 1 : q.max_marks; // always a real change, always allowed
+  // Two answers to check (made certain here): they are named at the top, and the buttons lead to them.
+  const path_ = `**/api/attempts/${att.id}`;
+  await p.route(path_, async (route) => {
+    const r = await route.fetch(), d = await r.json();
+    d.reviewed = 0;
+    d.evaluation.questions.forEach((x, i) => { x.needs_review = i < 2; x.check_note = i === 0 ? "Handwriting was hard to read. Please check." : "Two AI checks disagreed (1 vs 3 of 5). Please check."; });
+    await route.fulfill({ response: r, json: d });
+  });
+  await p.goto(BASE + `/app/attempts/${att.id}`);
+  const list = p.getByRole("region", { name: "Answers to check" });
+  ok(await visible(list.getByText("2 answers need your check")), "the review page says how many answers to check");
+  ok(await list.locator(".check-row").count() === 2 && /Question 1[\s\S]*hard to read[\s\S]*Question 2[\s\S]*disagreed/.test(await list.innerText()), "it names the questions and says why");
+  if (process.env.SHOTS) await p.screenshot({ path: `${process.env.SHOTS}/review-top.png` });
+  const inView = async (n) => { for (let i = 0; i < 30; i++) { const b = await p.locator(`#question-${n}`).boundingBox(); if (b && b.y >= 0 && b.y < 700) return true; await p.waitForTimeout(100); } return false; };
+  await list.getByRole("button", { name: "Check question 1" }).click();
+  ok(await inView(1), "the button goes to that question");
+  ok(await p.locator(".q-card.to-check").count() === 2, "only the questions to check are highlighted");
+  if (process.env.SHOTS) { await p.waitForTimeout(500); await p.screenshot({ path: `${process.env.SHOTS}/review-q.png` }); }
+  await p.locator("#question-1").getByRole("button", { name: /See the answer on page/ }).click();
+  ok(await visible(p.getByRole("dialog")), "the student's page opens from the question");
+  await p.keyboard.press("Escape");
+  await p.locator("#question-1").getByRole("button", { name: "Next to check: question 2" }).click();
+  ok(await inView(2) && await visible(p.locator("#question-2").getByRole("button", { name: "✓ Marks look right" })), "then to the next one, and the last can confirm the marks");
+  await p.unroute(path_);
+  // The rest uses this sheet with nothing waiting to be checked.
+  await p.route(path_, async (route) => { if (route.request().method() !== "GET") return route.continue(); const r = await route.fetch(), d = await r.json(); d.evaluation.questions.forEach((x) => { x.needs_review = false; }); await route.fulfill({ response: r, json: d }); });
   await p.goto(BASE + `/app/attempts/${att.id}`);
   const markInput = p.locator(`input[type=number]`).first();
   ok(await visible(markInput), "mark boxes are shown");

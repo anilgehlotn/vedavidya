@@ -135,6 +135,12 @@ table.t tr.click:hover td { background: #f4fbf8; }
 
 .q-card { padding: 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .q-card + .q-card { margin-top: 12px; }
+/* Answers waiting for the teacher's check */
+.q-card { scroll-margin-top: 76px; }
+.shell .q-card.to-check { border: 2px solid #f5d48a; background: #fffdf6; }
+.check-list { margin-bottom: 16px; border-color: #f5d48a; background: #fffdf6; }
+.check-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 10px 0; border-top: 1px solid var(--line); }
+.check-row .grow { min-width: 200px; }
 .q-meta { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .q-text { font-weight: 500; white-space: pre-wrap; }
 .opts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }

@@ -821,6 +821,16 @@ export function AttemptReview() {
     return !Number.isFinite(v) || v > max || v < -(q?.negative_marks ?? 0);
   };
   const invalid = Object.keys(edits).some(outOfRange);
+  /** The answers waiting for the teacher, in question order, and how to get to each one. */
+  const toCheck = editable && !d.reviewed ? (ev?.questions ?? []).map((q, i) => ({ q, n: i + 1 })).filter((x) => x.q.needs_review) : [];
+  const goTo = (n: number) => {
+    setQtab("all"); // the question may be hidden by the Objective / Written tabs
+    setTimeout(() => {
+      const el = document.getElementById(`question-${n}`);
+      el?.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+      el?.querySelector<HTMLInputElement>("input[type=number]")?.focus({ preventScroll: true });
+    }, 0);
+  };
 
   const save = async () => {
     setSaveErr(null);
@@ -841,6 +851,18 @@ export function AttemptReview() {
         <button className="btn btn-ghost no-print" onClick={() => window.print()}>Print</button>
       </PageTitle>
       {saveErr && <div className="error-box" style={{ marginBottom: 14 }}>{saveErr}</div>}
+      {toCheck.length > 0 && (
+        <section className="card card-pad no-print check-list" aria-label="Answers to check">
+          <b>⚠ {toCheck.length === 1 ? "1 answer needs" : `${toCheck.length} answers need`} your check</b>
+          <p className="small muted" style={{ margin: "4px 0 10px" }}>Open each one and compare the marks with the student's answer. Change the marks if they are wrong, then save.</p>
+          {toCheck.map(({ q, n }) => (
+            <div key={q.question_id} className="check-row">
+              <b>Question {n}</b><span className="small muted">{q.marks_awarded} / {q.max_marks} marks</span>
+              <span className="small grow">{q.check_note || "Please check this answer."}</span>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => goTo(n)}>Check question {n} ↓</button>
+            </div>))}
+        </section>
+      )}
       <ReportHeader d={d} />
       {d.report && d.score != null && <TopicChart topics={d.report.topics} />}
       {invalid && <div className="error-box" style={{ marginBottom: 14 }}>A mark is outside what that question allows (see the red box). Fix it to save.</div>}
@@ -902,7 +924,7 @@ export function AttemptReview() {
             if (qtab !== "all" && ((q?.type === "mcq" || q?.type === "numeric") ? "objective" : "written") !== qtab) return null;
             const marks = edits[qe.question_id] ?? qe.marks_awarded;
             return (
-              <div key={qe.question_id} className="q-card">
+              <div key={qe.question_id} id={`question-${i + 1}`} className={`q-card ${toCheck.some((x) => x.n === i + 1) ? "to-check" : ""}`}>
                 <div className="row between" style={{ alignItems: "flex-start" }}>
                   <div className="grow">
                     <div className="q-meta"><b>Q{i + 1}.</b>{q && <span className="badge">{q.topic}{q.subtopic ? ` › ${q.subtopic}` : ""}</span>}
@@ -939,6 +961,14 @@ export function AttemptReview() {
                   </div>
                 )}
                 {editable && qe.needs_review && !d.reviewed && qe.check_note && <div className="small" style={{ marginTop: 10, padding: "8px 12px", borderRadius: 10, background: "var(--amber-soft)", color: "var(--amber)" }}>⚠ {qe.check_note}</div>}
+                {toCheck.some((x) => x.n === i + 1) && (() => {
+                  const next = toCheck.find((x) => x.n > i + 1), at = Math.round(qe.location?.page ?? 0);
+                  return <div className="row wrap no-print" style={{ marginTop: 10 }}>
+                    {at >= 1 && at <= d.files && <button type="button" className="btn btn-ghost btn-sm" onClick={() => setPage(at - 1)}>See the answer on page {at}</button>}
+                    {next ? <button type="button" className="btn btn-ghost btn-sm" onClick={() => goTo(next.n)}>Next to check: question {next.n} ↓</button>
+                      : <button type="button" className="btn btn-primary btn-sm" onClick={save} disabled={invalid}>{dirty ? "Save changes" : "✓ Marks look right"}</button>}
+                  </div>;
+                })()}
                 {qe.mistake_note && qe.marks_awarded < qe.max_marks && <p className="small" style={{ marginTop: 10 }}><b>Mistake:</b> <MathText text={qe.mistake_note} className="inline" /></p>}
                 {qe.feedback && <p className="small" style={{ marginTop: 10 }}><b>Feedback:</b> <MathText text={qe.feedback} className="inline" /></p>}
               </div>
