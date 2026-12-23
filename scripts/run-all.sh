@@ -34,6 +34,8 @@ step "page grouping (unit)" bash -c "cd server && npx tsx ../scripts/unit-sheetm
 step "second check (unit)" bash -c "cd server && npx tsx ../scripts/unit-recheck.mts"
 step "one-page report (unit)" bash -c "cd server && npx tsx ../scripts/unit-report.mts"
 step "job queue (unit)" bash -c "cd server && npx tsx ../scripts/unit-jobs.mts"
+step "budget 5 rules (unit)" bash -c "cd server && npx tsx ../scripts/unit-budget5.mts"
+step "old modes unchanged" node scripts/golden-modes.mjs
 MOCK_FAIL_RATE=0.2 node scripts/mock-claude.mjs >"$WORK/mock.log" 2>&1 & MOCK=$!
 sleep 1
 start fresh; step "API suite" env DATA_DIR="$DATA" node scripts/e2e-api.mjs

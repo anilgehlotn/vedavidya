@@ -1,0 +1,45 @@
+// Budget ₹5: which models do which job, what they cost and the limits on every call. Change models here, not in code.
+// Prices are USD per million tokens, from the providers' own pages (checked 23 December 2026):
+//   https://platform.claude.com/docs/en/about-claude/pricing · https://docs.z.ai/guides/overview/pricing
+export const MODE_ID = "budget_5", MODE_NAME = "Budget ₹5";
+
+export type ProviderId = "claude" | "zai" | "gemini" | "qwen" | "kimi" | "minimax" | "deepseek";
+export type Role = "grader" | "checker" | "judge";
+export type Speed = "batch" | "instant";
+interface Price { /** First day this price applies (UTC). */ from: string; speed: Speed; in: number; out: number; cachedIn: number;
+  /** Requests with more input tokens than `over` are billed at these prices instead. */ long?: { over: number; in: number; out: number; cachedIn: number } }
+export interface ModelSpec { provider: ProviderId; label: string; batch: boolean; imageInput: boolean; prices: Price[] }
+
+export const MODELS: Record<string, ModelSpec> = {
+  "claude-haiku-5-5": { provider: "claude", label: "Claude Haiku 5.5", batch: true, imageInput: true, prices: [
+    { from: "2026-01-01", speed: "instant", in: 0.1, out: 0.5, cachedIn: 0.01, long: { over: 100_000, in: 0.5, out: 2.5, cachedIn: 0.05 } },
+    { from: "2026-01-01", speed: "batch", in: 0.05, out: 0.25, cachedIn: 0.005, long: { over: 100_000, in: 0.25, out: 1.25, cachedIn: 0.025 } }] },
+  "claude-sonnet-5-6": { provider: "claude", label: "Claude Sonnet 5.6", batch: true, imageInput: true, prices: [
+    { from: "2026-01-01", speed: "instant", in: 2, out: 10, cachedIn: 0.1 }, { from: "2026-01-01", speed: "batch", in: 1, out: 5, cachedIn: 0.05 }] },
+  // No batch API or batch price in Z.ai's docs, so it always runs at the normal price. Its thinking can't be switched off.
+  "glm-5.3-flash": { provider: "zai", label: "GLM-5.3-Flash", batch: false, imageInput: true, prices: [
+    { from: "2026-01-01", speed: "instant", in: 0.15, out: 0.5, cachedIn: 0.03 }] },
+};
+
+export interface ProviderSpec { id: ProviderId; label: string; baseUrl: string | null; state: "ready" | "locked" | "unconfirmed"; note: string }
+/** Base URLs are fixed to the official ones: a key can never be sent anywhere else. */
+export const PROVIDERS: ProviderSpec[] = [
+  { id: "zai", label: "Z.ai (GLM)", baseUrl: "https://api.z.ai/api/paas/v4", state: "ready", note: "Second examiner. Needs a parent's permission for each student." },
+  { id: "gemini", label: "Google Gemini", baseUrl: null, state: "locked", note: "Locked: needs Google's written approval" },
+  ...([["qwen", "Alibaba (Qwen)"], ["kimi", "Moonshot (Kimi)"], ["minimax", "MiniMax"], ["deepseek", "DeepSeek"]] as const).map(([id, label]) =>
+    ({ id, label, baseUrl: null, state: "unconfirmed" as const, note: "Off: image input, prices and under-18 rules not confirmed in official docs" })),
+];
+
+export interface Limits { effort: "low" | "medium" | "high"; /** Output limit, thinking included. */ maxOutput: number }
+export interface Setup { grader: string; checker: string; /** null: disputed questions go straight to the teacher. */ judge: string | null }
+/** The two set-ups being compared. No final choice until the accuracy test. */
+export const SETUPS: Record<"haiku" | "sonnet", Setup> = {
+  haiku: { grader: "claude-haiku-5-5", checker: "glm-5.3-flash", judge: "claude-sonnet-5-6" },
+  sonnet: { grader: "claude-sonnet-5-6", checker: "glm-5.3-flash", judge: null },
+};
+export const LIMITS: Record<string, Partial<Record<Role, Limits>>> = {
+  "claude-haiku-5-5": { grader: { effort: "medium", maxOutput: 36_000 } },
+  "claude-sonnet-5-6": { grader: { effort: "low", maxOutput: 4_000 }, judge: { effort: "low", maxOutput: 1_800 } },
+  "glm-5.3-flash": { checker: { effort: "low", maxOutput: 24_000 } },
+};
+export const CAP_INR = 5, DEFAULT_USD_INR = 92.8;
