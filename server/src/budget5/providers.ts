@@ -3,12 +3,14 @@
 //   unknown  – the connection broke or the server failed: it may have run, so its worst case stays counted
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
+import sharp from "sharp";
 import type { z } from "zod";
 import { AppError } from "../lib/errors.js";
 import { jobContext } from "../lib/jobs.js";
-import { PROVIDERS } from "./config.js";
+import { LIMITS, PROVIDERS } from "./config.js";
 import type { Usage } from "./money.js";
-import { Reply, RULES, SHAPE } from "./prompts.js";
+import { Reply, RULES, SHAPE, sheetPrompt, type RunQuestion } from "./prompts.js";
+import { parseReads } from "./rules.js";
 
 export interface Ask { model: string; effort: "low" | "medium" | "high"; maxOutput: number; images: { label: string; jpeg: Buffer }[]; text: string }
 export type Answer = { ok: true; text: string; /** null: the provider didn't say what it used, so the worst case is counted. */ usage: Usage | null } | { ok: false; error: string; usage: Usage | null };
@@ -93,20 +95,27 @@ async function zaiPost(key: string, body: unknown, ms: number) {
   if (!r.ok) throw fromStatus("zai", r.status, text.slice(0, 500));
   try { return JSON.parse(text); } catch (e) { throw new ProviderError("AI_ERROR", "Z.ai (GLM) sent an unreadable reply.", "unknown", { cause: e }); }
 }
-export async function zaiInstant(key: string, a: Ask): Promise<Answer> {
+export async function zaiInstant(key: string, a: Ask, ms = 8 * 60_000): Promise<Answer> {
   const d = await zaiPost(key, {
     model: a.model, max_tokens: a.maxOutput, stream: false, temperature: 0.1, thinking: { type: "enabled" }, reasoning_effort: a.effort, response_format: { type: "json_object" },
     messages: [{ role: "system", content: `${RULES}\n${SHAPE}` }, { role: "user", content: [...a.images.flatMap((i) => [{ type: "text", text: `${i.label}:` },
       { type: "image_url", image_url: { url: `data:image/jpeg;base64,${i.jpeg.toString("base64")}` } }]), { type: "text", text: a.text }] }],
-  }, 8 * 60_000);
+  }, ms);
   const c = d?.choices?.[0], u = d?.usage;
   const usage: Usage | null = Number.isFinite(u?.prompt_tokens) && Number.isFinite(u?.completion_tokens) ? { input: u.prompt_tokens, output: u.completion_tokens,
     thinking: u.completion_tokens_details?.reasoning_tokens ?? 0, cached: u.prompt_tokens_details?.cached_tokens ?? 0 } : null;
   if (c?.finish_reason !== "stop") return { ok: false, error: c?.finish_reason === "length" ? "GLM's answer was cut off" : c?.finish_reason === "sensitive" ? "GLM declined the page" : "GLM stopped early", usage };
   return { ok: true, text: String(c.message?.content ?? ""), usage };
 }
-/** "Test connection": the smallest real request (a fraction of a paisa). */
+const SAMPLE: RunQuestion = { id: "q1", type: "short", text: "A wave has frequency 170 Hz and wavelength 2 m. Find its speed.", options: [], correct_option: null, numeric_answer: 340, unit: "m/s", marks: 1, negative_marks: 0, diagram: false, solution: "v = f × λ = 340 m/s", criteria: [{ id: "a", text: "Finds 340 m/s", marks: 1 }] };
+/** "Test connection": marks a made-up one-line page with exactly the settings used for real sheets, so passing means marking works.
+ *  Costs a few paise. No student's work is used. */
 export async function zaiTest(key: string, model: string): Promise<string | null> {
-  try { await zaiPost(key, { model, max_tokens: 16, messages: [{ role: "user", content: "Reply OK" }] }, 30_000); return null; }
-  catch (e) { return e instanceof ProviderError ? e.message : "The test failed"; }
+  try {
+    const jpeg = await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="800" height="400"><rect width="800" height="400" fill="white"/><text x="60" y="180" font-size="44">v = 170 x 2 = 340 m/s</text></svg>')).jpeg().toBuffer();
+    const a = await zaiInstant(key, { model, ...LIMITS[model].checker!, images: [{ label: "Page 1", jpeg }], text: sheetPrompt("Physics", [SAMPLE], null) }, 90_000);
+    if (!a.ok) return `${a.error} during the test.`;
+    const p = parseReads(a.text, [SAMPLE], 1);
+    return p.ok ? null : `GLM answered, but not in the form marking needs (${p.error}). Test again; if it keeps failing, don't use it for real sheets.`;
+  } catch (e) { return e instanceof ProviderError ? e.message : "The test failed"; }
 }

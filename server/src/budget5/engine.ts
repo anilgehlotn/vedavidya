@@ -22,7 +22,7 @@ import { claudeBatch, claudeBatchResults, claudeInstant, ProviderError, zaiInsta
 import { criteriaProblems, decide, disputes, marksFor, parseReads, sheetTotal, type Read, type Reason } from "./rules.js";
 
 export interface RunRow { id: string; org_id: string; attempt_id: string; speed: Speed; state: string; step: number; questions: string; files: string; geometry: string | null;
-  grader: string | null; checker: string | null; judge: string; notes: string; charge_ref: string | null }
+  grader: string | null; checker: string | null; judge: string; notes: string; charge_ref: string | null; context: string | null }
 type Reads = { reads: Read[] } | { error: string };
 type Judged = Record<string, { read: Read } | { skipped: string }>;
 const ACTIVE = "('queued','grading','checking')";
@@ -56,18 +56,33 @@ export function startProblem(attemptId: string): string | null {
   if (!json<string[]>(a.files, []).length) return "No pages uploaded for this student.";
   return null;
 }
+/** A failed marking that already paid for something and stopped only because a provider refused or was busy, or null.
+ *  It is carried on instead of started afresh, so the examiner that did answer isn't paid twice. */
+function resumable(attemptId: string, speed: Speed, questions: string, files: string, context: string): RunRow | null {
+  const r = one<RunRow & { error: string | null }>("SELECT * FROM b5_runs WHERE attempt_id = ? AND created_at > datetime('now', '-20 days') ORDER BY created_at DESC, rowid DESC LIMIT 1", attemptId); // Claude keeps batch answers for 29 days
+  const a = one<{ status: string; error_code: string | null; error_ref: string | null }>("SELECT status, error_code, error_ref FROM attempts WHERE id = ?", attemptId)!;
+  if (!r || r.state !== "failed" || a.status !== "failed" || !a.error_ref || !r.error?.includes(a.error_ref)) return null; // marked in another mode since
+  if (r.speed !== speed || r.questions !== questions || r.files !== files || r.context !== context || !(committedInr(r.id) > 0)) return null;
+  // "Invalid" counts only when a request was refused: a batch that can't be fetched any more would fail the same way every time.
+  const refused = callsOf(r.id).some((c) => c.state === "failed" && c.cost_inr === 0);
+  return ["AI_NO_CREDIT", "AI_KEY_REJECTED", "AI_BUSY"].includes(a.error_code ?? "") || (a.error_code === "AI_REQUEST_INVALID" && refused) ? r : null;
+}
 /** Starts marking a sheet. A sheet that is already being marked isn't started (or paid for) again. */
 export function startRun(o: { attemptId: string; speed: Speed; userId?: string; chargeRef?: string | null }): { run_id: string; already: boolean } {
   const live = one<{ id: string }>(`SELECT id FROM b5_runs WHERE attempt_id = ? AND state IN ${ACTIVE}`, o.attemptId);
   if (live) return { run_id: live.id, already: true };
   const problem = startProblem(o.attemptId); if (problem) throw new PermanentError(problem, "B5_NOT_READY", { status: 400 });
   if (one("SELECT 1 FROM jobs WHERE dedupe_key = ? AND type = 'mark_attempt' AND status IN ('queued','processing')", `mark:${o.attemptId}`)) throw new PermanentError("This sheet is already being marked with another model.", "B5_NOT_READY", { status: 409 });
-  const a = one<any>("SELECT a.files, t.org_id, t.paper_id FROM attempts a JOIN tests t ON t.id = a.test_id WHERE a.id = ?", o.attemptId)!;
-  const questions = one<{ questions: string }>("SELECT questions FROM b5_criteria WHERE paper_id = ?", a.paper_id)!.questions, id = uid("b5");
+  const a = one<any>("SELECT a.files, a.test_id, t.org_id, t.paper_id, p.subject, p.marking_notes FROM attempts a JOIN tests t ON t.id = a.test_id JOIN question_papers p ON p.id = t.paper_id WHERE a.id = ?", o.attemptId)!;
+  const questions = one<{ questions: string }>("SELECT questions FROM b5_criteria WHERE paper_id = ?", a.paper_id)!.questions;
+  const context = JSON.stringify([boxesOf(a.test_id), a.subject, a.marking_notes]), old = resumable(o.attemptId, o.speed, questions, a.files, context), id = old?.id ?? uid("b5"), step = old ? old.step + 1 : 0;
   together(() => {
-    run("INSERT INTO b5_runs (id, org_id, attempt_id, speed, questions, files, charge_ref, created_by) VALUES (?,?,?,?,?,?,?,?)", id, a.org_id, o.attemptId, o.speed, questions, a.files, o.chargeRef ?? null, o.userId ?? null);
+    if (old) {
+      run("DELETE FROM b5_calls WHERE run_id = ? AND state = 'failed' AND cost_inr = 0", id); // refused, so free: may be made again
+      run("UPDATE b5_runs SET state = 'queued', step = ?, error = NULL, finished_at = NULL, charge_ref = ?, created_by = ? WHERE id = ?", step, o.chargeRef ?? null, o.userId ?? null, id);
+    } else run("INSERT INTO b5_runs (id, org_id, attempt_id, speed, questions, files, context, charge_ref, created_by) VALUES (?,?,?,?,?,?,?,?,?)", id, a.org_id, o.attemptId, o.speed, questions, a.files, context, o.chargeRef ?? null, o.userId ?? null);
     run("UPDATE attempts SET status = 'evaluating', error = NULL, error_code = NULL, error_ref = NULL WHERE id = ?", o.attemptId);
-    next(o.attemptId, a.org_id, id, 0);
+    next(o.attemptId, a.org_id, id, step);
   });
   return { run_id: id, already: false };
 }

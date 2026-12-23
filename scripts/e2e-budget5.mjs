@@ -85,7 +85,7 @@ try {
   await t0.getByRole("button", { name: "Save and check" }).click(); await t0.getByAltText("Bilal's first page with details hidden").waitFor(); await shot(t0, "namebox");
   const hid = await (await fetch(`${API}/attempts/${atts[0].id}/budget5/hidden/1`, { headers: { Authorization: `Bearer ${T}` } })).arrayBuffer(), im = sharp(Buffer.from(hid)), md = await im.metadata(), st = await sharp(await im.extract({ left: Math.round(md.width * 0.08), top: Math.round(md.height * 0.045), width: Math.round(md.width * 0.3), height: Math.round(md.height * 0.035) }).toBuffer()).stats();
   ok(st.channels[0].stdev < 4, "the name can't be read in what the AI gets"); await t0.keyboard.press("Escape");
-  ok(/permission/i.test((await call("POST", `/tests/${test}/evaluate`, T, {})).data.error) && !sent.some((x) => /image/.test(x)), "no sheet is sent without a parent's permission");
+  ok(/permission/i.test((await call("POST", `/tests/${test}/evaluate`, T, {})).data.error) && !sent.some((x) => /image/.test(x) && !x.includes("A wave has frequency 170 Hz")), "no sheet is sent without a parent's permission");
   await t0.getByRole("button", { name: "Permission" }).click(); await t0.getByLabel("Asha").check(); await t0.getByRole("button", { name: "I have written permission" }).click(); await t0.getByText("✓ Given").waitFor(); await shot(t0, "permission"); await t0.keyboard.press("Escape");
 
   console.log("▸ Marking and review");
