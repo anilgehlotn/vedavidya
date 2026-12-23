@@ -17,9 +17,10 @@ export function criteriaProblems(q: B5Question): string[] {
 }
 
 export const Read = z.object({
-  question_id: z.string(), page: z.number().int().min(0), status: z.enum(["answered", "partial", "unanswered", "unreadable"]),
+  question_id: z.string(), /** Where the answer starts and ends. */ page: z.number().int().min(0), end_page: z.number().int().min(0), status: z.enum(["answered", "partial", "unanswered", "unreadable"]),
   quote: z.string(), criteria_met: z.array(z.string()), final_answer: z.string().nullable(), option: z.number().int().nullable(),
   top: z.number().min(0).max(1), bottom: z.number().min(0).max(1), reason: z.string(), feedback: z.string(),
+  mistake: z.enum(["none", "concept", "careless", "incomplete", "presentation", "not_attempted"]),
 });
 export type Read = z.infer<typeof Read>;
 const Reads = z.object({ questions: z.array(Read) });
@@ -37,7 +38,7 @@ export function parseReads(text: string, questions: B5Question[], pages: number)
     if (reads.has(x.question_id)) return { ok: false, error: `question ${x.question_id} answered twice` };
     if (new Set(x.criteria_met).size !== x.criteria_met.length || x.criteria_met.some((c) => !q.criteria.some((k) => k.id === c))) return { ok: false, error: `bad criteria for ${x.question_id}` };
     const written = x.status === "answered" || x.status === "partial";
-    if (x.page > pages || (written && (x.page < 1 || x.bottom <= x.top))) return { ok: false, error: `bad position for ${x.question_id}` };
+    if (x.page > pages || x.end_page > pages || (written && (x.page < 1 || x.end_page < x.page || (x.end_page === x.page && x.bottom <= x.top)))) return { ok: false, error: `bad position for ${x.question_id}` };
     if (!written && x.criteria_met.length) return { ok: false, error: `marks for an ${x.status} answer: ${x.question_id}` };
     reads.set(x.question_id, x);
   }

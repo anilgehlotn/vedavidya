@@ -49,6 +49,11 @@ export function settle(id: number, u: Usage, error: string | null = null) {
     error ? "failed" : "done", cost, u.input, u.output, u.thinking, u.cached, error, id);
   return cost;
 }
+/** The call may have run but its real cost can't be known (broken connection, crash): count its worst case. */
+export const lose = (id: number, error: string | null) =>
+  run("UPDATE b5_calls SET state = ?, cost_inr = reserved_inr, error = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ? AND cost_inr IS NULL", error ? "failed" : "done", error, id);
+/** The provider was too busy to take the call: nothing ran, so the same call may be made again later. */
+export const forget = (id: number) => run("DELETE FROM b5_calls WHERE id = ? AND cost_inr IS NULL", id);
 /** The provider refused the call or never ran it, so it cost nothing. Only for failures known not to be billed. */
 export const release = (id: number, error: string) =>
   run("UPDATE b5_calls SET state = 'failed', cost_inr = 0, error = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ? AND cost_inr IS NULL", error, id);

@@ -35,6 +35,7 @@ step "second check (unit)" bash -c "cd server && npx tsx ../scripts/unit-recheck
 step "one-page report (unit)" bash -c "cd server && npx tsx ../scripts/unit-report.mts"
 step "job queue (unit)" bash -c "cd server && npx tsx ../scripts/unit-jobs.mts"
 step "budget 5 rules (unit)" bash -c "cd server && npx tsx ../scripts/unit-budget5.mts"
+step "budget 5 marking (mocked)" bash -c "cd server && npx tsx ../scripts/unit-budget5-engine.mts"
 step "old modes unchanged" node scripts/golden-modes.mjs
 MOCK_FAIL_RATE=0.2 node scripts/mock-claude.mjs >"$WORK/mock.log" 2>&1 & MOCK=$!
 sleep 1

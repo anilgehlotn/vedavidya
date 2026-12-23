@@ -32,14 +32,15 @@ export const PROVIDERS: ProviderSpec[] = [
 
 export interface Limits { effort: "low" | "medium" | "high"; /** Output limit, thinking included. */ maxOutput: number }
 export interface Setup { grader: string; checker: string; /** null: disputed questions go straight to the teacher. */ judge: string | null }
-/** The two set-ups being compared. No final choice until the accuracy test. */
-export const SETUPS: Record<"haiku" | "sonnet", Setup> = {
-  haiku: { grader: "claude-haiku-5-5", checker: "glm-5.3-flash", judge: "claude-sonnet-5-6" },
-  sonnet: { grader: "claude-sonnet-5-6", checker: "glm-5.3-flash", judge: null },
-};
+/** Sonnet as main examiner was priced from the real bill (about Rs 13 a student), so Haiku is the main examiner. */
+export const SETUP: Setup = { grader: "claude-haiku-5-5", checker: "glm-5.3-flash", judge: "claude-sonnet-5-6" };
 export const LIMITS: Record<string, Partial<Record<Role, Limits>>> = {
   "claude-haiku-5-5": { grader: { effort: "medium", maxOutput: 36_000 } },
-  "claude-sonnet-5-6": { grader: { effort: "low", maxOutput: 4_000 }, judge: { effort: "low", maxOutput: 1_800 } },
+  "claude-sonnet-5-6": { judge: { effort: "low", maxOutput: 1_800 } },
   "glm-5.3-flash": { checker: { effort: "low", maxOutput: 24_000 } },
 };
 export const CAP_INR = 5, DEFAULT_USD_INR = 92.8;
+/** "Instant" costs twice as much on Claude, so it thinks less and may write less. */
+export const INSTANT_LIMITS: Limits = { effort: "low", maxOutput: 20_000 };
+/** Pages are sent at this size. A Claude image is at most 56 × 56 tokens; GLM's docs give no number, so it is assumed higher. */
+export const PAGE_EDGE = 1568, IMAGE_TOKENS: Record<string, number> = { claude: 3136, zai: 4500 };

@@ -37,12 +37,12 @@ ok((M.reserve(plan("r2", "nan", "claude-haiku-5-5", "batch", NaN, 100)) as any).
 const d = M.reserve(plan("r3", "checker:1", "glm-5.3-flash", "instant", 30000, 24000)); if (d.ok) M.markSent(d.id);
 ok(M.committedInr("r3") > 1.5, "a call cut off by a crash stays counted");
 if (d.ok) M.release(d.id, "refused"); ok(M.committedInr("r3") === 0, "a refused call costs nothing");
-const sure = (s: keyof typeof C.SETUPS, input: number) => (["grader", "checker"] as const).reduce((t, role) => { const m = C.SETUPS[s][role], sp = C.MODELS[m].batch ? "batch" as const : "instant" as const; return t + M.worstCaseInr(m, sp, input, C.LIMITS[m][role]!.maxOutput); }, 0);
-ok(sure("haiku", 25000) < 5 && sure("sonnet", 25000) < 5.8, `worst case for both examiners: Haiku ₹${sure("haiku", 25000).toFixed(2)}, Sonnet ₹${sure("sonnet", 25000).toFixed(2)}`);
+const sure = (["grader", "checker"] as const).reduce((t, role) => { const m = C.SETUP[role]; return t + M.worstCaseInr(m, C.MODELS[m].batch ? "batch" : "instant", 25000, C.LIMITS[m][role]!.maxOutput); }, 0);
+ok(sure < 3, `worst case for both examiners leaves money for third checks (₹${sure.toFixed(2)})`);
 
 // ---- marks
 const q = (o: Partial<Q> = {}): Q => ({ id: "q1", type: "short", marks: 3, negative_marks: 0, diagram: false, correct_option: null, numeric_answer: null, unit: null, criteria: [{ id: "a", text: "Formula", marks: 1 }, { id: "b", text: "Working", marks: 1 }, { id: "c", text: "Answer", marks: 0.5 }, { id: "d", text: "Unit", marks: 0.5 }], ...o });
-const r = (met: string[], o: Partial<Rd> = {}): Rd => ({ question_id: "q1", page: 1, status: "answered", quote: "", criteria_met: met, final_answer: null, option: null, top: 0.1, bottom: 0.2, reason: "", feedback: "", ...o });
+const r = (met: string[], o: Partial<Rd> = {}): Rd => ({ question_id: "q1", page: 1, end_page: 1, mistake: "none", status: "answered", quote: "", criteria_met: met, final_answer: null, option: null, top: 0.1, bottom: 0.2, reason: "", feedback: "", ...o });
 ok(R.marksFor(q(), r(["a", "c"])) === 1.5 && R.marksFor(q(), r(["a", "b", "c", "d"])) === 3 && R.marksFor(q(), r([])) === 0, "marks are added from the criteria");
 const mcq = q({ type: "mcq", marks: 1, negative_marks: 0.25, correct_option: 2, criteria: [{ id: "a", text: "Right option", marks: 1 }] });
 ok(R.marksFor(mcq, r([], { option: 2 })) === 1 && R.marksFor(mcq, r(["a"], { option: 1 })) === -0.25 && R.marksFor(mcq, r(["a"], { option: null })) === 0, "the answer key decides MCQs");
@@ -55,7 +55,7 @@ ok(parse(good).ok && parse("```json\n" + good + "\n```").ok, "a good reply is re
 const bad = (x: any) => parse(JSON.stringify({ questions: x }));
 ok(!parse("Sure! Here you go").ok && !parse("{}").ok && !parse(good.slice(0, -4)).ok, "broken replies are refused");
 ok(!bad([]).ok && !bad([r([]), r([])]).ok && !bad([r([], { question_id: "q9" })]).ok, "missing, repeated and unknown questions are refused");
-ok(!bad([r(["z"])]).ok && !bad([r(["a", "a"])]).ok && !bad([r([], { page: 9 })]).ok && !bad([r(["a"], { status: "unanswered" })]).ok, "impossible criteria, pages and marks are refused");
+ok(!bad([r(["z"])]).ok && !bad([r(["a", "a"])]).ok && !bad([r([], { page: 9, end_page: 9 })]).ok && !bad([r(["a"], { status: "unanswered" })]).ok, "impossible criteria, pages and marks are refused");
 
 // ---- checks in code
 ok(R.calc("340 × 2 / 4") === 170 && R.calc("2+3*4^2") === 50 && R.calc("(1−3)×2") === -4 && R.calc("process.exit()") === null && R.calc("v*2") === null, "sums are worked out safely");
