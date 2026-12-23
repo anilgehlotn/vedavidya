@@ -32,6 +32,7 @@ import { PracticePlayer } from "./pages/app/Insights";
 import Platform from "./pages/app/Platform";
 import Practice from "./pages/app/Practice";
 import ReviewMapping from "./pages/app/ReviewMapping";
+import { AiProviders, Criteria } from "./pages/app/Budget5";
 
 // The preview runs inside a frame without real URLs, so it keeps routes in memory.
 const Router = ({ children }: { children: React.ReactNode }) =>
@@ -65,6 +66,8 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
             <Route path="notices" element={<Notices />} />
             <Route path="settings" element={<Settings />} />
             <Route path="platform" element={<Platform />} />
+            <Route path="providers" element={<AiProviders />} />
+            <Route path="papers/:id/criteria" element={<Criteria />} />
             <Route path="papers" element={<PaperList />} />
             <Route path="papers/new" element={<PaperGenerate />} />
             <Route path="papers/:id" element={<PaperDetail />} />

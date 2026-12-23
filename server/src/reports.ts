@@ -327,6 +327,7 @@ function drawStudent(doc: Doc, r: TestReport, s: StudentResult) {
   if (top && MISTAKES[top[0]]?.tip) plan.push(`In the next test: ${MISTAKES[top[0]].tip.charAt(0).toLowerCase()}${MISTAKES[top[0]].tip.slice(1)}`);
   if (!plan.length) plan.push("Keep it up: try harder questions from the same chapters.");
   bullets(doc, plan.map((p, i) => `${i + 1}.  ${p}`), C.coral, L, W, false);
+  if ((s.ev as { meta?: { mode?: string } }).meta?.mode === "budget_5") txt(doc, "AI helped to mark this sheet. A teacher can check and change any mark.", { size: 8.5, color: C.muted });
 }
 
 // ---------------------------------------------------------------- the corrected answer sheet

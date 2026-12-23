@@ -755,3 +755,12 @@ td .menu-wrap .pop-menu { min-width: 230px; }
   .topic-row .topic-score { grid-column: 1 / -1; grid-row: 2; }
   .hide-phone { display: none; }
 }
+
+/* Budget ₹5 */
+.b5-two { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.b5-draw { position: relative; border: 1px solid var(--line-2); cursor: crosshair; touch-action: none; user-select: none; min-height: 120px; }
+.b5-draw img { pointer-events: none; }
+.b5-box { position: absolute; border: 2px solid var(--accent); background: rgba(90, 90, 90, .55); color: #fff; font-weight: 700; display: grid; place-items: center; pointer-events: none; }
+.b5-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+.b5-exam { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-width: 0; }
+@media (max-width: 700px) { .b5-two { grid-template-columns: minmax(0, 1fr); } }

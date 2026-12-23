@@ -3,6 +3,7 @@
 //   unknown  – the connection broke or the server failed: it may have run, so its worst case stays counted
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
+import type { z } from "zod";
 import { AppError } from "../lib/errors.js";
 import { jobContext } from "../lib/jobs.js";
 import { PROVIDERS } from "./config.js";
@@ -70,6 +71,17 @@ export async function claudeBatchResults(key: string, batchId: string): Promise<
         : { ok: false, usage: none, error: r.result.type === "expired" ? "Claude didn't get to it within 24 hours" : r.result.type === "canceled" ? "The request was cancelled at Claude" : "Claude couldn't process the request" }); // these are never billed
     return out;
   } catch (e) { throw claudeError(e); }
+}
+
+/** One structured answer from Claude at the normal price (used once per paper, not per student). */
+export async function claudeJson<T>(key: string, o: { model: string; maxOutput: number; system: string; text: string; format: z.ZodType<T> }): Promise<{ data: T | null; usage: Usage }> {
+  let m: any;
+  try { m = await claude(key, 0).messages.stream({ model: o.model, max_tokens: o.maxOutput, system: o.system, output_config: { effort: "medium", format: zodOutputFormat(o.format) as any }, messages: [{ role: "user", content: o.text }] } as any, { signal: jobContext()?.signal }).finalMessage(); }
+  catch (e) { throw claudeError(e); }
+  const a = claudeAnswer(m); let raw: unknown = null;
+  if (a.ok) try { raw = JSON.parse(a.text); } catch { /* handled below */ }
+  const p = o.format.safeParse(raw);
+  return { data: p.success ? p.data : null, usage: a.usage! };
 }
 
 const zaiUrl = () => (process.env.ZAI_BASE_URL ?? PROVIDERS.find((p) => p.id === "zai")!.baseUrl!) + "/chat/completions"; // the variable is for tests

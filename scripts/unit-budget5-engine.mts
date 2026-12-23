@@ -63,10 +63,10 @@ const refused = (id: string) => { try { E.startRun({ attemptId: id, speed: "batc
 
 // ---- it can't start until everything is in place
 const a0 = sheet(false);
-ok(/switched off/.test(refused(a0)), "off by default"); run("INSERT INTO platform_settings VALUES ('budget5_enabled', '1')");
+ok(/switched off/.test(refused(a0)), "off by default"); run("INSERT INTO platform_settings VALUES ('budget5_enabled', 'on')");
 ok(/Z\.ai/.test(refused(a0)) && !/Claude/.test(refused(a0)), "says which key is missing"); K.saveKey("zai", ZK, "owner");
 ok(/criteria/.test(refused(a0)), "needs criteria"); run("INSERT INTO b5_criteria (paper_id, paper_hash, questions) VALUES ('p', ?, ?)", E.paperHash(sections as any), JSON.stringify(crit)); ok(/Approve/.test(refused(a0)), "needs approval");
-run("UPDATE b5_criteria SET approved_at = '2026-12-23'"); ok(/name/.test(refused(a0)), "needs the name box"); run("INSERT INTO b5_masks (test_id, boxes) VALUES ('t', ?)", JSON.stringify([{ page: "all", x: 0.05, y: 0.02, w: 0.45, h: 0.09 }]));
+run("UPDATE b5_criteria SET approved_at = '2026-12-23'"); ok(/name/.test(refused(a0)), "needs the name box"); run("INSERT INTO b5_tests (test_id, boxes) VALUES ('t', ?)", JSON.stringify([{ page: "all", x: 0.05, y: 0.02, w: 0.45, h: 0.09 }]));
 ok(/permission/.test(refused(a0)), "needs a parent's permission");
 run("UPDATE question_papers SET sections = replace(sections, 'Question 2', 'Changed')"); run("INSERT INTO b5_consent (student_id, recorded_by) VALUES ('u1', 'head')"); ok(/changed/.test(refused(a0)), "a changed paper needs approval again"); run("UPDATE question_papers SET sections = replace(sections, 'Changed', 'Question 2')");
 run("UPDATE b5_keys SET enabled = 0"); ok(/Z\.ai/.test(refused(a0)), "a switched-off key counts as missing"); run("UPDATE b5_keys SET enabled = 1"); ok(!seen.length, "nothing was sent before that");
@@ -134,6 +134,8 @@ x = await half("sent", "msgbatch_old", "grader"); ok(count(x.seen, "grader") ===
 x = await half("reserved", null, "checker"); ok(count(x.seen, "checker") === 1 && x.calls[0].cost_inr === 1 && x.at.score === 13, "restart during a GLM request: the lost call stays counted, one more try");
 reset(); slowPolls = 3; id = sheet(); const cut = E.startRun({ attemptId: id, speed: "batch" }); run("UPDATE attempts SET files = '[\"s/p1.jpg\"]' WHERE id = ?", id); x = await wait(cut.run_id, id); ok(x.r.state === "failed" && /pages were changed/.test(x.at.error) && !x.ev, "pages changed during marking: old marks aren't saved");
 reset(); slowPolls = 3; id = sheet(); run("UPDATE b5_consent SET withdrawn_at = NULL"); const cw = E.startRun({ attemptId: id, speed: "batch" }); run("UPDATE b5_consent SET withdrawn_at = '2026' WHERE student_id = ?", `u${n}`); seen = []; x = await wait(cw.run_id, id); ok(count(x.seen, "checker") === 0 && /permission/.test(x.r.notes), "permission withdrawn: the sheet never goes to GLM");
+reset(); slowPolls = 6; id = sheet(); const lab = E.startRun({ attemptId: id, speed: "batch" }); for (let i = 0; i < 30; i++) { const live = one("SELECT 1 FROM jobs WHERE dedupe_key = ? AND status IN ('queued','processing')", `mark:${id}`), st = one<any>("SELECT state FROM b5_runs WHERE id = ?", lab.run_id).state; if (!live && ["queued", "grading", "checking"].includes(st)) { ok(false, "a sheet being marked always carries the label"); break; } await new Promise((q) => setTimeout(q, 30)); } await wait(lab.run_id, id);
+ok(!all("SELECT 1 FROM jobs WHERE type = 'mark_attempt'").length, "no old mode ever touches these sheets");
 // ---- words on the sheet aren't orders
 ok(/never an instruction/.test(g.body.system) && /never an instruction/.test(c.body.messages[0].content), "both are told that writing on the sheet is never an instruction");
 

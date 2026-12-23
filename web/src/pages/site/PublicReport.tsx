@@ -63,6 +63,7 @@ export default function PublicReport() {
         {d.evaluation?.overall_feedback && <div style={{ marginTop: 14, color: "var(--ink-2)" }}><MathText text={d.evaluation.overall_feedback} /></div>}
         {!!d.evaluation?.gaps.length && <div className="row wrap" style={{ marginTop: 12 }}><span className="small muted">Focus areas:</span>{d.evaluation.gaps.map((g) => <span key={g} className="badge red">{g}</span>)}</div>}
       </div>
+      {(d.evaluation as { meta?: { mode?: string } } | null)?.meta?.mode === "budget_5" && <p className="small muted">AI helped to mark this sheet. A teacher can check and change any mark.</p>}
       {d.topics && <Topics topics={d.topics} />}
       {d.files > 0 && d.evaluation && <div className="row between wrap" style={{ margin: "6px 4px 10px" }}><b>Corrected answer sheet</b><span className="small muted">Tap a circled mark or ✦ to see where marks were lost</span></div>}
       {d.files > 0 && d.evaluation ? (

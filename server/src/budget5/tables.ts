@@ -44,13 +44,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_b5_runs_active ON b5_runs(attempt_id) WHER
 CREATE TABLE IF NOT EXISTS b5_criteria (
   paper_id TEXT PRIMARY KEY REFERENCES question_papers(id) ON DELETE CASCADE,
   paper_hash TEXT NOT NULL, questions TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('making','ready','failed')), error TEXT, cost_inr REAL NOT NULL DEFAULT 0,
   approved_by TEXT, approved_at TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
--- Where the name, roll number and school are printed on this test's sheets: [{page: "first"|"all", x, y, w, h}], fractions of the page.
-CREATE TABLE IF NOT EXISTS b5_masks (
+-- Per test: where the name, roll number and school are printed ([{page: "first"|"all", x, y, w, h}], fractions of the page), and the Instant switch.
+CREATE TABLE IF NOT EXISTS b5_tests (
   test_id TEXT PRIMARY KEY REFERENCES tests(id) ON DELETE CASCADE,
-  boxes TEXT NOT NULL, saved_by TEXT, saved_at TEXT DEFAULT CURRENT_TIMESTAMP
+  boxes TEXT NOT NULL DEFAULT '[]', instant INTEGER NOT NULL DEFAULT 0, saved_by TEXT, saved_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+-- Who confirmed or changed which mark, and when. Kept like grade_corrections: no foreign keys.
+CREATE TABLE IF NOT EXISTS b5_reviews (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, org_id TEXT NOT NULL, attempt_id TEXT NOT NULL, run_id TEXT NOT NULL, question_id TEXT NOT NULL,
+  ai_marks REAL, old_marks REAL, new_marks REAL NOT NULL, note TEXT, teacher_id TEXT NOT NULL, at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_b5_reviews ON b5_reviews(attempt_id);
 -- A parent's permission to send this student's (masked) sheets to Z.ai. withdrawn_at set: no longer allowed.
 CREATE TABLE IF NOT EXISTS b5_consent (
   student_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,

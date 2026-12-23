@@ -18,6 +18,7 @@ import { inOrg, subjectInCourse } from "../lib/scope.js";
 import { charge, priceOf, refund, requireCredits } from "../lib/credits.js";
 import { queuePracticeForTest } from "./practice.js";
 import { ensureSubtopics } from "./papers.js";
+import { budget5Chosen, budget5Evaluate } from "../budget5/routes.js";
 import type { Question, Section, SheetEvaluation, SheetRecheck } from "../ai/schemas.js";
 
 export const testRoutes = Router();
@@ -853,6 +854,7 @@ function enqueue(ids: string[], chargeUserId?: string) {
 }
 
 testRoutes.post("/tests/:id/evaluate", staff, (req, res) => {
+  if (budget5Chosen(req)) return budget5Evaluate(req, res);
   const t = one("SELECT id FROM tests WHERE id = ? AND org_id = ?", req.params.id, req.user!.org_id);
   if (!t) return res.status(404).json({ error: "Test not found" });
   const paperIssue = paperProblem(paperFor(req.params.id));

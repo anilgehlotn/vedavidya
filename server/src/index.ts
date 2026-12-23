@@ -19,6 +19,7 @@ import { reportRoutes } from "./routes/reports.js";
 import { sendReportRoutes } from "./routes/sendreports.js";
 import { uploadRoutes, cleanStaleUploads } from "./routes/uploads.js";
 import { adminRoutes } from "./routes/admin.js";
+import { budget5Routes } from "./budget5/routes.js";
 import { onJobDone, startJobs } from "./lib/jobs.js";
 import { one, STORAGE_PERSISTENT, DATA_DIR } from "./db.js";
 import { scheduleBackups } from "./lib/backup.js";
@@ -109,6 +110,7 @@ if (process.env.ENABLE_TEST_ROUTES === "1") {
 }
 app.use("/api", publicRoutes);
 app.use("/api", requireAuth, demoReadOnly, orgRoutes, paperRoutes, testRoutes, practiceRoutes, reportRoutes, sendReportRoutes, analyticsRoutes, settingsRoutes, uploadRoutes, adminRoutes);
+app.use("/api", requireAuth, demoReadOnly, budget5Routes);
 app.use("/api", (_req, res) => res.status(404).json({ error: "Not found" }));
 
 const onError: ErrorRequestHandler = (err, req, res, _next) => {

@@ -10,6 +10,7 @@ import { refund } from "../lib/credits.js";
 import { AppError } from "../lib/errors.js";
 import { checkStopped, enqueueJob, PermanentError, registerJob, stage } from "../lib/jobs.js";
 import { log } from "../lib/log.js";
+import { queuePracticeForTest } from "../routes/practice.js";
 import { storage } from "../lib/storage.js";
 import "./tables.js";
 import { CAP_INR, IMAGE_TOKENS, INSTANT_LIMITS, LIMITS, MODE_ID, MODELS, SETUP, type Role, type Speed } from "./config.js";
@@ -32,7 +33,9 @@ function together<T>(fn: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try { const r = fn(); db.exec("COMMIT"); return r; } catch (e) { db.exec("ROLLBACK"); throw e; }
 }
-export const isEnabled = () => one<{ value: string }>("SELECT value FROM platform_settings WHERE key = 'budget5_enabled'")?.value === "1";
+/** off: nobody can use it · test: only the app owner · on: every institute. Off until the owner changes it. */
+export const availability = (): "off" | "test" | "on" => { const v = one<{ value: string }>("SELECT value FROM platform_settings WHERE key = 'budget5_enabled'")?.value; return v === "test" || v === "on" ? v : "off"; };
+export const boxesOf = (testId: string) => json<MaskBox[]>(one<{ boxes: string }>("SELECT boxes FROM b5_tests WHERE test_id = ?", testId)?.boxes ?? null, []);
 export const paperHash = (sections: Section[]) => crypto.createHash("sha256").update(JSON.stringify(sections.flatMap((s) => s.questions)
   .map((q) => [q.id, q.type, q.text, q.options, q.correct_option, q.numeric_answer, q.marks, q.negative_marks, q.solution, q.rubric]))).digest("hex");
 export const hasConsent = (studentId: string) => Boolean(one("SELECT 1 FROM b5_consent WHERE student_id = ? AND withdrawn_at IS NULL", studentId));
@@ -41,14 +44,14 @@ export const hasConsent = (studentId: string) => Boolean(one("SELECT 1 FROM b5_c
 export function startProblem(attemptId: string): string | null {
   const a = one<any>("SELECT a.student_id, a.files, a.test_id, t.org_id, t.paper_id, p.status, p.sections FROM attempts a JOIN tests t ON t.id = a.test_id LEFT JOIN question_papers p ON p.id = t.paper_id WHERE a.id = ?", attemptId);
   if (!a) return "Sheet not found.";
-  if (!isEnabled()) return "Budget ₹5 is switched off.";
+  if (availability() === "off") return "Budget ₹5 is switched off.";
   const ai = aiProblem(a.org_id) ?? missingKey(a.org_id); if (ai) return ai;
   if (!a.paper_id || !["draft", "approved"].includes(a.status)) return "The question paper isn't ready.";
   const c = one<any>("SELECT * FROM b5_criteria WHERE paper_id = ?", a.paper_id);
   if (!c?.approved_at) return "Approve this paper's yes/no criteria first.";
   if (c.paper_hash !== paperHash(json<Section[]>(a.sections, []))) return "The question paper changed after its criteria were approved. Check and approve them again.";
   const qs = json<RunQuestion[]>(c.questions, []); if (!qs.length || qs.some((q) => criteriaProblems(q).length)) return "This paper's yes/no criteria aren't complete.";
-  if (!one("SELECT 1 FROM b5_masks WHERE test_id = ?", a.test_id)) return "Mark where the student's name is on the sheet first, so it can be hidden.";
+  if (!boxesOf(a.test_id).length) return "Mark where the student's name is on the sheet first, so it can be hidden.";
   if (!hasConsent(a.student_id)) return "A parent's permission isn't recorded for this student.";
   if (!json<string[]>(a.files, []).length) return "No pages uploaded for this student.";
   return null;
@@ -58,17 +61,23 @@ export function startRun(o: { attemptId: string; speed: Speed; userId?: string; 
   const live = one<{ id: string }>(`SELECT id FROM b5_runs WHERE attempt_id = ? AND state IN ${ACTIVE}`, o.attemptId);
   if (live) return { run_id: live.id, already: true };
   const problem = startProblem(o.attemptId); if (problem) throw new PermanentError(problem, "B5_NOT_READY", { status: 400 });
-  if (one("SELECT 1 FROM jobs WHERE dedupe_key = ? AND status IN ('queued','processing')", `mark:${o.attemptId}`)) throw new PermanentError("This sheet is already being marked with another model.", "B5_NOT_READY", { status: 409 });
+  if (one("SELECT 1 FROM jobs WHERE dedupe_key = ? AND type = 'mark_attempt' AND status IN ('queued','processing')", `mark:${o.attemptId}`)) throw new PermanentError("This sheet is already being marked with another model.", "B5_NOT_READY", { status: 409 });
   const a = one<any>("SELECT a.files, t.org_id, t.paper_id FROM attempts a JOIN tests t ON t.id = a.test_id WHERE a.id = ?", o.attemptId)!;
   const questions = one<{ questions: string }>("SELECT questions FROM b5_criteria WHERE paper_id = ?", a.paper_id)!.questions, id = uid("b5");
   together(() => {
     run("INSERT INTO b5_runs (id, org_id, attempt_id, speed, questions, files, charge_ref, created_by) VALUES (?,?,?,?,?,?,?,?)", id, a.org_id, o.attemptId, o.speed, questions, a.files, o.chargeRef ?? null, o.userId ?? null);
     run("UPDATE attempts SET status = 'evaluating', error = NULL, error_code = NULL, error_ref = NULL WHERE id = ?", o.attemptId);
-    enqueueJob("b5_step", { run_id: id, step: 0 }, { orgId: a.org_id });
+    next(o.attemptId, a.org_id, id, 0);
   });
   return { run_id: id, already: false };
 }
 
+/** Queues the next step. Its job carries the sheet's "already being marked" label (mark:<sheet>), so nothing else in the
+ *  app, such as the check for forgotten sheets at start-up, begins marking (and paying for) the same sheet. */
+function next(attemptId: string, orgId: string, runId: string, step: number, delaySeconds = 0) {
+  const job = enqueueJob("b5_step", { run_id: runId, step }, { orgId, delaySeconds });
+  run("UPDATE jobs SET dedupe_key = ? WHERE id = ?", `mark:${attemptId}`, job);
+}
 const load = (id: string) => one<RunRow>("SELECT * FROM b5_runs WHERE id = ?", id);
 const note = (id: string, text: string) => { const n = json<string[]>(load(id)!.notes, []); if (!n.includes(text)) run("UPDATE b5_runs SET notes = ? WHERE id = ?", JSON.stringify([...n, text]), id); };
 const setState = (id: string, s: string) => run("UPDATE b5_runs SET state = ? WHERE id = ?", s, id);
@@ -225,7 +234,9 @@ function finish(s: Sheet) {
     const spot = (y: number, n: number) => (geo[n - 1] ? toOriginal(geo[n - 1], 0.9, y) : { x: 0.9, y });
     const end = placed.page ? spot(placed.bottom, placed.end_page) : { x: 0, y: 0 }, start = placed.page && placed.page === placed.end_page ? spot(placed.top, placed.page).y : 0;
     const extra = out.review && j && "skipped" in j ? ` (no third check: ${j.skipped})` : "";
-    detail.push({ question_id: q.id, max: q.marks, final: out.marks, by: out.by, disputed: why, review: out.review ? (q.diagram ? out.review : `${out.review}${extra}`) : null,
+    const where = !placed.page ? [] : Array.from({ length: Math.min(3, Math.max(0, placed.end_page - placed.page) + 1) }, (_, i) => { const n = placed.page + i;
+      return { page: n, top: n === placed.page ? spot(placed.top, n).y : 0, bottom: n === placed.end_page ? spot(placed.bottom, n).y : 1 }; });
+    detail.push({ question_id: q.id, where, max: q.marks, final: out.marks, by: out.by, disputed: why, review: out.review ? (q.diagram ? out.review : `${out.review}${extra}`) : null,
       examiners: ([["grader", a], ["checker", b], ["judge", c]] as const).flatMap(([role, x]) => (x ? [{ role, model: MODELS[SETUP[role]!].label, marks: marksFor(q, x), status: x.status, quote: x.quote, criteria_met: x.criteria_met, reason: x.reason, page: role === "judge" ? null : x.page }] : [])) });
     const right = q.type === "mcq" && q.correct_option !== null ? out.marks >= q.marks : null;
     return { question_id: q.id, attempted: !blank, transcription: used.quote,
@@ -245,6 +256,12 @@ function finish(s: Sheet) {
     run("UPDATE attempts SET status = 'evaluated', error = NULL, error_code = NULL, error_ref = NULL, evaluation = ?, score = ?, max_score = ?, reviewed = 0, evaluated_at = CURRENT_TIMESTAMP WHERE id = ?", JSON.stringify(ev), score, max, r.attempt_id);
     run("UPDATE b5_runs SET state = ?, detail = ?, error = NULL, finished_at = CURRENT_TIMESTAMP WHERE id = ?", review ? "needs_review" : "done", JSON.stringify(detail), r.id);
   });
+  // As in the other modes: a re-marked sheet gets a fresh Fix-it plan if results are already out.
+  if (one("SELECT 1 FROM practice_sets WHERE attempt_id = ?", r.attempt_id)) {
+    run("DELETE FROM practice_sets WHERE attempt_id = ?", r.attempt_id);
+    const out = one<{ id: string }>("SELECT t.id FROM tests t JOIN attempts a ON a.test_id = t.id WHERE a.id = ? AND t.results_published = 1", r.attempt_id);
+    if (out) queuePracticeForTest(out.id, [r.attempt_id]);
+  }
   log.info("b5.done", { run: r.id, attempt: r.attempt_id, org: r.org_id, inr: Math.round(cost * 100) / 100, review, questions: s.qs.length });
   if (cost > CAP_INR) log.error("b5.over_limit", { run: r.id, inr: cost }); // a provider counted more tokens than its documented maximum
 }
@@ -253,7 +270,7 @@ function finish(s: Sheet) {
 async function advance(r: RunRow) {
   const t = one<any>("SELECT t.id, p.subject, p.marking_notes FROM attempts a JOIN tests t ON t.id = a.test_id JOIN question_papers p ON p.id = t.paper_id WHERE a.id = ?", r.attempt_id);
   if (!t) return { skipped: "test deleted" };
-  const masks = json<MaskBox[]>(one<{ boxes: string }>("SELECT boxes FROM b5_masks WHERE test_id = ?", t.id)?.boxes ?? null, []);
+  const masks = boxesOf(t.id);
   if (!masks.length) throw new PermanentError("The name box isn't marked for this test, so nothing was sent.", "B5_NOT_READY");
   const s = new Sheet(r, json<RunQuestion[]>(r.questions, []), masks, t.subject, t.marking_notes);
   if (r.state === "queued") setState(r.id, "grading");
@@ -264,7 +281,7 @@ async function advance(r: RunRow) {
   // Look again soon at first, then every two minutes. The number makes sure only one job carries the run on.
   together(() => {
     if (run("UPDATE b5_runs SET step = step + 1 WHERE id = ? AND step = ?", r.id, r.step).changes)
-      enqueueJob("b5_step", { run_id: r.id, step: r.step + 1 }, { orgId: r.org_id, delaySeconds: r.step < 10 ? POLL() : POLL() * 4 });
+      next(r.attempt_id, r.org_id, r.id, r.step + 1, r.step < 10 ? POLL() : POLL() * 4);
   });
   return { waiting: true };
 }

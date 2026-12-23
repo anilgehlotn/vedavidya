@@ -13,6 +13,7 @@ import { FixitCell, MistakeBars, MISTAKES, TestInsights, TopTip, useInsights } f
 import { CreditLine } from "./Credits";
 import { ClassUploadWizard, PaperStep, Step, type ClassUpload } from "./TestFlow";
 import { SendReportsModal } from "./SendReports";
+import { Budget5Off, Budget5Panel, Budget5Review } from "./Budget5";
 import { MathText } from "../../components/MathText";
 // The corrected-sheet viewer (with maths rendering) loads only when a marked sheet is opened.
 const SheetView = lazy(() => import("./SheetView").then((m) => ({ default: m.SheetView })));
@@ -493,10 +494,11 @@ export function TestDetail() {
         {next.busy && <span className="spinner" />}
         <span className="grow"><b>{d.results_published ? "Done" : `Step ${stepN} of 4`}:</b> {next.text}</span>
         {next.action && <button className={`btn btn-sm ${next.action.primary ? "btn-primary" : "btn-ghost"}`} onClick={next.action.run}>{next.action.label}</button>}
-        {next.action?.label.startsWith("✦ Mark") && !d.paper_problem && <CreditLine action="mark_sheet" units={toEvaluate} />}
+        {next.action?.label.startsWith("✦ Mark") && !d.paper_problem && <Budget5Off><CreditLine action="mark_sheet" units={toEvaluate} /></Budget5Off>}
         {!showSteps && next.action?.label === "Publish results" && fixItChoice}
         <button className="btn-link small" onClick={() => setShowSteps(!showSteps)} aria-expanded={showSteps}>{showSteps ? "Hide steps" : "All steps"}</button>
       </div>
+      {!DEMO && offline && <Budget5Panel testId={d.id} busy={marking > 0} />}
       {showSteps && <div className="card card-pad steps" style={{ marginBottom: 16 }}>
         <PaperStep t={d} state={s1} onChange={() => { setMsg("Question paper added."); t.reload(true); }} />
         {offline ? (
@@ -519,7 +521,7 @@ export function TestDetail() {
               {marking > 0 ? <><span className="spinner" /><span className="small"><b>Marking {marking} sheet{marking > 1 ? "s" : ""}…</b> {scored.length} done. You can leave this page.</span></>
                 : <button className={`btn ${toEvaluate ? "btn-primary" : "btn-ghost"}`} disabled={!toEvaluate || DEMO} onClick={() => evaluate()}>✦ Mark {toEvaluate || ""} answer sheet{toEvaluate === 1 ? "" : "s"}</button>}
               {toEvaluate > 0 && !marking && d.paper_problem && <span className="small" style={{ color: "var(--amber)" }}>{d.paper_problem}</span>}
-              {toEvaluate > 0 && !marking && !d.paper_problem && !DEMO && <CreditLine action="mark_sheet" units={toEvaluate} />}
+              {toEvaluate > 0 && !marking && !d.paper_problem && !DEMO && <Budget5Off><CreditLine action="mark_sheet" units={toEvaluate} /></Budget5Off>}
               {scored.length > 0 && !marking && <span className="small">{scored.length} marked · average <b>{avg}%</b>. Open any sheet to check or change marks.</span>}
               {toCheck > 0 && <button className="btn btn-ghost btn-sm" style={{ borderColor: "var(--amber)", color: "var(--amber)" }} onClick={() => setFilter("check")}>⚠ {toCheck} answer{toCheck > 1 ? "s" : ""} need your check</button>}
             </div>
@@ -863,6 +865,7 @@ export function AttemptReview() {
             </div>))}
         </section>
       )}
+      <Budget5Review attemptId={d.id} mode={(ev as { meta?: { mode?: string } } | null)?.meta?.mode} onSaved={() => a.reload(true)} />
       <ReportHeader d={d} />
       {d.report && d.score != null && <TopicChart topics={d.report.topics} />}
       {invalid && <div className="error-box" style={{ marginBottom: 14 }}>A mark is outside what that question allows (see the red box). Fix it to save.</div>}

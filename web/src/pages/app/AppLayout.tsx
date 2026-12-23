@@ -27,6 +27,7 @@ function menuFor(user: User): Item[] {
     { to: "/app/analytics", label: "Analytics", icon: "chart" },
   ];
   if (user.is_super_admin) institute.push({ to: "/app/platform", label: "Platform", icon: "shield" });
+  if (user.is_super_admin) institute.push({ to: "/app/providers", label: "AI Providers", icon: "settings" });
   return [
     { to: "/app", label: "Home", icon: "home", end: true },
     { id: "assess", label: "Assessments", icon: "assess", children: [

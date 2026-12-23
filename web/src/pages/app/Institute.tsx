@@ -1,4 +1,5 @@
 // Centres & batches, students, staff, notices and settings.
+import { Budget5Option, useBudget5 } from "./Budget5";
 import { CreditsPanel, useCredits } from "./Credits";
 import { useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -295,23 +296,26 @@ function AiModeCard({ isAdmin, status, onChange }: { isAdmin: boolean; status: A
   const toast = useToast();
   const pick = async (mode: AiMode) => {
     setErr(null);
-    try { onChange(await api<AiStatus>("/settings/ai/mode", { method: "PUT", body: { mode } })); toast.success(`Marking quality: ${MODES.find((m) => m.id === mode)!.title.replace(" (recommended)", "")}.`); }
+    try { if (b5On) { await api("/budget5/choose", { method: "PUT", body: { on: false } }); b5.reload(true); }
+      onChange(await api<AiStatus>("/settings/ai/mode", { method: "PUT", body: { mode } })); toast.success(`Marking quality: ${MODES.find((m) => m.id === mode)!.title.replace(" (recommended)", "")}.`); }
     catch (e) { setErr((e as Error).message); }
   };
   const u = usage.data;
+  const b5 = useBudget5(), b5On = Boolean(b5.data?.visible && b5.data.chosen);
   return (
     <div className="stack" style={{ borderTop: "1px solid var(--line)", paddingTop: 14, marginTop: 4 }}>
       <b>Marking quality and cost</b>
       <div className="stack" style={{ gap: 8 }}>
         {MODES.map((m) => (
-          <label key={m.id} className={`mode-opt ${status.mode === m.id ? "on" : ""}`}>
-            <input type="radio" name="ai-mode" checked={status.mode === m.id} disabled={!isAdmin || status.demo} onChange={() => pick(m.id)} />
+          <label key={m.id} className={`mode-opt ${status.mode === m.id && !b5On ? "on" : ""}`}>
+            <input type="radio" name="ai-mode" checked={status.mode === m.id && !b5On} disabled={!isAdmin || status.demo} onChange={() => pick(m.id)} />
             <span className="grow"><b>{m.title}</b><span className="small muted" style={{ display: "block" }}>{m.desc}</span></span>
             <span className="small" style={{ whiteSpace: "nowrap" }}>{onCredits
               ? (credits.data ? `${credits.data.mark_by_mode[m.id]} credit${credits.data.mark_by_mode[m.id] === 1 ? "" : "s"} per sheet` : "")
               : m.cost}</span>
           </label>
         ))}
+        {b5.data?.visible && !status.demo && <Budget5Option info={b5.data} isAdmin={isAdmin} onChange={() => b5.reload(true)} />}
       </div>
       <div className="small muted">Now: papers → {MODEL_NAME(status.models.paper)} · marking → {MODEL_NAME(status.models.marking)} · second check → {MODEL_NAME(status.models.recheck)}{!isAdmin && " · Only an admin can change this."}</div>
       <ErrorBox error={err} />
