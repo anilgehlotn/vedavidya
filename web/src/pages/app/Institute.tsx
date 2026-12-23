@@ -292,6 +292,7 @@ function AiModeCard({ isAdmin, status, onChange }: { isAdmin: boolean; status: A
   const usage = useApi<AiUsage>("/settings/ai/usage");
   const onCredits = !status.own_key && status.platform_available && !status.demo;
   const credits = useCredits();
+  const { refresh } = useAuth();
   const [err, setErr] = useState<string | null>(null);
   const toast = useToast();
   const pick = async (mode: AiMode) => {
@@ -315,7 +316,7 @@ function AiModeCard({ isAdmin, status, onChange }: { isAdmin: boolean; status: A
               : m.cost}</span>
           </label>
         ))}
-        {b5.data?.visible && !status.demo && <Budget5Option info={b5.data} isAdmin={isAdmin} onChange={() => b5.reload(true)} />}
+        {b5.data?.visible && !status.demo && <Budget5Option info={b5.data} isAdmin={isAdmin} claudeHint={status.own_key ? status.hint : null} onChange={(b) => b5.setData(b)} onClaude={(s) => { onChange(s as AiStatus); void refresh(); }} />}
       </div>
       <div className="small muted">Now: papers → {MODEL_NAME(status.models.paper)} · marking → {MODEL_NAME(status.models.marking)} · second check → {MODEL_NAME(status.models.recheck)}{!isAdmin && " · Only an admin can change this."}</div>
       <ErrorBox error={err} />

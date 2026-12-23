@@ -11,9 +11,9 @@ import { rateLimit } from "../ratelimit.js";
 import { isSuperAdmin, superAdmin } from "../routes/admin.js";
 import { CAP_INR, DEFAULT_USD_INR, MODE_ID, MODE_NAME, MODELS, PROVIDERS, SETUP, type ProviderId } from "./config.js";
 import { makeCriteria, paperOf } from "./criteria.js";
-import { availability, boxesOf, hasConsent, paperHash, startProblem, startRun } from "./engine.js";
+import { boxesOf, hasConsent, paperHash, startProblem, startRun } from "./engine.js";
 import { preparePage } from "./images.js";
-import { keyFor, keyStatus, missingKey, saveKey } from "./keys.js";
+import { availability, keyFor, keyStatus, missingKey, orgKey, orgKeyStatus, orgKeyTested, removeOrgKey, saveKey, saveOrgKey, sharedKey } from "./keys.js";
 import { usdInr } from "./money.js";
 import type { RunQuestion } from "./prompts.js";
 import { zaiTest } from "./providers.js";
@@ -22,20 +22,45 @@ import { criteriaProblems, sheetTotal } from "./rules.js";
 export const budget5Routes = Router();
 const wrap = (fn: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response, next: NextFunction) => { fn(req, res).catch(next); };
 const setSetting = (key: string, value: string) => run("INSERT INTO platform_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
-const visible = (userId: string) => { const a = availability(); return a === "on" || (a === "test" && isSuperAdmin(userId)); };
+const visible = (userId: string) => { const a = availability(); return ((a === "on" || a === "own") && !one("SELECT 1 FROM users u JOIN orgs o ON o.id = u.org_id WHERE u.id = ? AND o.is_demo = 1", userId)) || (a === "test" && isSuperAdmin(userId)); };
 const only = (req: Request, res: Response, next: NextFunction) => (visible(req.user!.id) ? next() : res.status(404).json({ error: "Not found" }));
 const chosen = (orgId: string) => one<{ value: string }>("SELECT value FROM platform_settings WHERE key = ?", `budget5_org:${orgId}`)?.value === "1";
 /** True when this person's marking button should use Budget ₹5. With it off (or in owner-only testing), the old modes run as before. */
 export const budget5Chosen = (req: Request) => chosen(req.user!.org_id) && visible(req.user!.id);
 const creditPrice = () => { const v = Number(one<{ value: string }>("SELECT value FROM platform_settings WHERE key = 'budget5_credits'")?.value ?? 0.5); return Number.isFinite(v) && v >= 0 ? v : 0.5; };
 
-budget5Routes.get("/budget5", staff, (req, res) => {
-  if (!visible(req.user!.id)) return res.json({ visible: false });
-  res.json({ visible: true, chosen: chosen(req.user!.org_id), missing: missingKey(req.user!.org_id), name: MODE_NAME, text: "Haiku + GLM, up to ₹5 per student", cap: CAP_INR, credits: creditPrice(), testing: availability() === "test" });
+function info(req: Request) {
+  const org = req.user!.org_id, z = orgKeyStatus(org);
+  return { visible: true, chosen: chosen(req.user!.org_id), missing: missingKey(req.user!.org_id), name: MODE_NAME, text: "Haiku + GLM, up to ₹5 per student", cap: CAP_INR, credits: creditPrice(), testing: availability() === "test",
+    keys: req.user!.role === "admin" ? { claude: Boolean(keyFor("claude", org)), zai: { ...z, shared: !z.saved && Boolean(keyFor("zai", org)) } } : null };
+}
+budget5Routes.get("/budget5", staff, (req, res) => { res.json(visible(req.user!.id) ? info(req) : { visible: false }); });
+const Key = z.string().trim().min(16, "that key is too short").max(300).regex(/^[\x21-\x7e]+$/, "that doesn't look like a key");
+const orgKeyLimit = rateLimit("b5-org-key", 10, 10 * 60_000, (r) => r.user?.org_id ?? r.ip ?? "?");
+/** Tries the institute's key on a made-up page. The result is dropped if the key was replaced meanwhile. */
+async function testOrgKey(org: string) {
+  const key = orgKey(org); if (!key) return;
+  const problem = await zaiTest(key, SETUP.checker); if (orgKey(org) === key) orgKeyTested(org, problem);
+}
+budget5Routes.put("/budget5/key", adminOnly, only, orgKeyLimit, wrap(async (req, res) => {
+  const { key } = z.object({ key: Key }).parse(req.body);
+  if (/^sk-ant-/.test(key)) return res.status(400).json({ error: "That is a Claude key. Paste the key from z.ai here." });
+  saveOrgKey(req.user!.org_id, key, req.user!.id); await testOrgKey(req.user!.org_id); res.json(info(req));
+}));
+budget5Routes.post("/budget5/key/test", adminOnly, only, orgKeyLimit, wrap(async (req, res) => {
+  if (!orgKey(req.user!.org_id)) return res.status(400).json({ error: "No Z.ai key saved yet." });
+  await testOrgKey(req.user!.org_id); res.json(info(req));
+}));
+budget5Routes.delete("/budget5/key", adminOnly, only, (req, res) => {
+  removeOrgKey(req.user!.org_id);
+  if (missingKey(req.user!.org_id)) setSetting(`budget5_org:${req.user!.org_id}`, "0"); // back to the normal mode, so marking keeps working
+  res.json(info(req));
 });
 budget5Routes.put("/budget5/choose", adminOnly, only, (req, res) => {
   const { on } = z.object({ on: z.boolean() }).parse(req.body), missing = missingKey(req.user!.org_id);
   if (on && missing) return res.status(400).json({ error: `${missing}.` });
+  const failed = orgKeyStatus(req.user!.org_id).test_error;
+  if (on && failed) return res.status(400).json({ error: `The Z.ai key doesn't work yet: ${failed}` });
   setSetting(`budget5_org:${req.user!.org_id}`, on ? "1" : "0"); // the institute's normal mode is left as it is
   res.json({ chosen: on });
 });
@@ -49,21 +74,21 @@ const usable = (id: string) => PROVIDERS.find((p) => p.id === id && p.state === 
 budget5Routes.get("/admin/providers", superAdmin, (_req, res) => res.json(providerList()));
 budget5Routes.put("/admin/providers/:id", superAdmin, keyLimit, (req, res) => {
   const p = usable(String(req.params.id)); if (!p) return res.status(400).json({ error: PROVIDERS.find((x) => x.id === req.params.id)?.note ?? "Unknown provider" });
-  const b = z.object({ key: z.string().trim().min(16, "that key is too short").max(300).regex(/^[\x21-\x7e]+$/, "that doesn't look like a key").optional(), enabled: z.boolean().optional() }).parse(req.body);
+  const b = z.object({ key: Key.optional(), enabled: z.boolean().optional() }).parse(req.body);
   if (b.key) saveKey(p.id, b.key, req.user!.id);
   if (b.enabled !== undefined) run("UPDATE b5_keys SET enabled = ? WHERE provider = ?", b.enabled ? 1 : 0, p.id);
   res.json(providerList());
 });
 budget5Routes.post("/admin/providers/:id/test", superAdmin, keyLimit, wrap(async (req, res) => {
   const p = usable(String(req.params.id)); if (!p) return res.status(400).json({ error: "This provider can't be tested yet." });
-  const key = keyFor(p.id, req.user!.org_id); if (!key) return res.status(400).json({ error: "Save the key and switch it on first." });
+  const key = sharedKey(p.id); if (!key) return res.status(400).json({ error: "Save the key and switch it on first." });
   const problem = await zaiTest(key, SETUP.checker);
   run("UPDATE b5_keys SET tested_at = CURRENT_TIMESTAMP, test_error = ? WHERE provider = ?", problem, p.id);
   res.json(providerList());
 }));
 budget5Routes.delete("/admin/providers/:id", superAdmin, (req, res) => { run("DELETE FROM b5_keys WHERE provider = ?", String(req.params.id) as ProviderId); res.json(providerList()); });
 budget5Routes.put("/admin/budget5", superAdmin, (req, res) => {
-  const b = z.object({ availability: z.enum(["off", "test", "on"]).optional(), usd_inr: z.number().min(50).max(200).optional() }).parse(req.body);
+  const b = z.object({ availability: z.enum(["off", "test", "own", "on"]).optional(), usd_inr: z.number().min(50).max(200).optional() }).parse(req.body);
   if (b.availability) setSetting("budget5_enabled", b.availability);
   if (b.usd_inr) setSetting("budget5_usd_inr", String(b.usd_inr));
   res.json(providerList());

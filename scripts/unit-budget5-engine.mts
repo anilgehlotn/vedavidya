@@ -63,7 +63,9 @@ const refused = (id: string) => { try { E.startRun({ attemptId: id, speed: "batc
 
 // ---- it can't start until everything is in place
 const a0 = sheet(false);
-ok(/switched off/.test(refused(a0)), "off by default"); run("INSERT INTO platform_settings VALUES ('budget5_enabled', 'on')");
+ok(/Z\.ai/.test(refused(a0)), "on by default, but nothing runs without a Z.ai key"); K.saveKey("zai", ZK, "owner"); ok(/Z\.ai/.test(refused(a0)), "the owner's key isn't used by institutes until the owner shares it"); run("DELETE FROM b5_keys");
+K.saveOrgKey("o", ZK, "head"); ok(K.keyFor("zai", "o") === ZK && K.keyFor("zai", "other") === null, "an institute's key is only its own"); ok(!JSON.stringify([all("SELECT * FROM b5_org_keys"), K.orgKeyStatus("o")]).includes(ZK), "an institute's key is stored encrypted"); K.removeOrgKey("o");
+run("INSERT INTO platform_settings VALUES ('budget5_enabled', 'off')"); ok(/switched off/.test(refused(a0)), "the owner can switch it off"); run("UPDATE platform_settings SET value = 'on' WHERE key = 'budget5_enabled'");
 ok(/Z\.ai/.test(refused(a0)) && !/Claude/.test(refused(a0)), "says which key is missing"); K.saveKey("zai", ZK, "owner");
 ok(/criteria/.test(refused(a0)), "needs criteria"); run("INSERT INTO b5_criteria (paper_id, paper_hash, questions) VALUES ('p', ?, ?)", E.paperHash(sections as any), JSON.stringify(crit)); ok(/Approve/.test(refused(a0)), "needs approval");
 run("UPDATE b5_criteria SET approved_at = '2026-12-23'"); ok(/name/.test(refused(a0)), "needs the name box"); run("INSERT INTO b5_tests (test_id, boxes) VALUES ('t', ?)", JSON.stringify([{ page: "all", x: 0.05, y: 0.02, w: 0.45, h: 0.09 }]));

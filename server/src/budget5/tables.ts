@@ -67,6 +67,11 @@ CREATE TABLE IF NOT EXISTS b5_consent (
 CREATE TABLE IF NOT EXISTS b5_keys (
   provider TEXT PRIMARY KEY, key_enc TEXT NOT NULL, last4 TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
   tested_at TEXT, test_error TEXT, saved_by TEXT, saved_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+-- An institute's own Z.ai key, saved by its admin in Settings and used only for that institute. Encrypted the same way.
+CREATE TABLE IF NOT EXISTS b5_org_keys (
+  org_id TEXT PRIMARY KEY REFERENCES orgs(id) ON DELETE CASCADE, key_enc TEXT NOT NULL, last4 TEXT NOT NULL,
+  tested_at TEXT, test_error TEXT, saved_by TEXT, saved_at TEXT DEFAULT CURRENT_TIMESTAMP
 )`);
 // What else shaped the requests (name boxes, subject, the teacher's rules): a failed marking is only carried on while this is the same.
 if (!all<{ name: string }>("PRAGMA table_info(b5_runs)").some((c) => c.name === "context")) db.exec("ALTER TABLE b5_runs ADD COLUMN context TEXT");

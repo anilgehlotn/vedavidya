@@ -46,14 +46,26 @@ try {
   for (const [i, n] of ["Asha", "Bilal"].entries()) await call("POST", `/attempts/${atts[i].id}/files`, T, { upload_ids: await uploadAll(API, T, [["p1.jpg", await sharp(svg(n)).jpeg().toBuffer()]], "student_sheet") });
   await waitProcessed(API, T, test);
 
-  console.log("▸ Hidden until the owner allows it");
-  ok((await call("GET", "/budget5", T)).data.visible === false, "teachers don't see it by default");
+  browser = await chromium.launch(); const errors = [];
+  console.log("▸ A school admin sets it up alone in Settings");
+  { const T2 = (await call("POST", "/auth/register", null, { institute: "Hill School", name: "Head2", email: "head2@example.com", password: "Head-pass#2026" })).data.token, ctx = await browser.newContext({ viewport: { width: 390, height: 900 } }), p = await ctx.newPage(); p.setDefaultTimeout(8000); p.on("pageerror", (e) => errors.push(e.message)); p.on("dialog", (d) => d.accept());
+    await p.goto(`${BASE}/login`); await p.evaluate((t) => localStorage.setItem("vedavidya_token", t), T2); await p.goto(`${BASE}/app/settings`);
+    const radio = p.locator(".mode-opt", { hasText: "Budget ₹5" }).locator("input"), keys = p.getByLabel("Budget ₹5 keys", { exact: true }); await radio.click(); await keys.waitFor(); ok(await keys.locator("input[type=password]").count() === 2, "picking it opens the Claude and Z.ai key boxes"); ok(!(await radio.isChecked()), "not chosen before the keys work");
+    if (process.env.SHOTS) await p.screenshot({ path: path.join(process.env.SHOTS, "own-keys.png"), fullPage: true });
+    await keys.locator('input[name="b5-zai-key"]').fill("zai-WRONGKEY-abcdefgh-0000"); await keys.getByRole("button", { name: "Save key" }).nth(1).click(); await keys.getByText("● Not working").waitFor(); ok((await call("PUT", "/budget5/choose", T2, { on: true })).status === 400, "can't be chosen with a key that doesn't work");
+    await keys.locator('input[name="b5-zai-key"]').fill(ZKEY); await keys.getByRole("button", { name: "Save key" }).nth(1).click(); await keys.getByText("● Working").waitFor(); await until(async () => (await call("GET", "/budget5", T2)).data.chosen, "chosen by itself"); ok(await until(() => radio.isChecked(), "radio"), "it switches on once both keys work");
+    ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "key boxes fit on a phone"); if (process.env.SHOTS) await p.screenshot({ path: path.join(process.env.SHOTS, "own-keys-done.png"), fullPage: true });
+    ok((await call("GET", "/budget5", T)).data.keys.zai.saved === false && /Z\.ai/.test((await call("GET", "/budget5", T)).data.missing), "another school doesn't get this key"); ok((await call("PUT", "/budget5/key", T2, { key: "sk-ant-aaaaaaaaaaaaaaaaaaaa" })).status === 400, "a Claude key in the Z.ai box is refused");
+    await keys.getByRole("button", { name: "Remove Z.ai key" }).click(); await keys.getByText("● No key").waitFor(); const after = (await call("GET", "/budget5", T2)).data; ok(!after.chosen && after.missing, "removing the key goes back to the normal mode"); ok((await call("PUT", "/budget5/key", null, { key: ZKEY })).status === 401, "needs a login"); await ctx.close(); }
+
+  console.log("▸ Hidden when the owner switches it off");
+  await call("PUT", "/admin/budget5", root, { availability: "off" });
+  ok((await call("GET", "/budget5", T)).data.visible === false, "schools don't see it while off");
   for (const [m, p, b] of [["GET", `/tests/${test}/budget5`], ["GET", `/papers/${paper.id}/criteria`], ["PUT", "/budget5/choose", { on: true }], ["GET", `/attempts/${atts[0].id}/budget5`]]) ok((await call(m, p, T, b)).status === 404, `${m} ${p.split("/").pop()} is hidden while off`);
   for (const [m, p, b] of [["GET", "/admin/providers"], ["PUT", "/admin/providers/zai", { key: "zai-someone-elses-key" }], ["PUT", "/admin/budget5", { availability: "on" }], ["DELETE", "/admin/providers/zai"], ["POST", "/admin/providers/zai/test", {}]]) ok([403, 404].includes((await call(m, p, T, b)).status), `a school admin can't ${m} ${p}`);
   await call("PUT", "/admin/budget5", root, { availability: "test" });
   ok((await call("GET", "/budget5", T)).data.visible === false && (await call("GET", "/budget5", root)).data.visible === true, "testing: only the owner sees it");
 
-  browser = await chromium.launch(); const errors = [];
   const open = async (token, w = 1280) => { const ctx = await browser.newContext({ viewport: { width: w, height: 900 } }), page = await ctx.newPage(); page.setDefaultTimeout(8000); page.on("pageerror", (e) => errors.push(e.message)); page.on("dialog", (d) => d.accept()); page.on("response", async (r) => { if (/json/.test(r.headers()["content-type"] ?? "")) seenByBrowser.push(await r.text().catch(() => "")); }); await page.goto(`${BASE}/login`); await page.evaluate((t) => localStorage.setItem("vedavidya_token", t), token); return page; };
   const shot = async (page, name) => { if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, `${name}.png`), fullPage: true }); };
   const wide = async (page, what) => ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${what}: nothing runs off the side`);

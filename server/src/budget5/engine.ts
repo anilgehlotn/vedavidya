@@ -15,7 +15,7 @@ import { storage } from "../lib/storage.js";
 import "./tables.js";
 import { CAP_INR, IMAGE_TOKENS, INSTANT_LIMITS, LIMITS, MODE_ID, MODELS, SETUP, type Role, type Speed } from "./config.js";
 import { crop, preparePage, toOriginal, type MaskBox, type Page } from "./images.js";
-import { keyFor, missingKey } from "./keys.js";
+import { availability, keyFor, missingKey } from "./keys.js";
 import { callsOf, committedInr, forget, lose, markSent, release, reserve, settle } from "./money.js";
 import { cropPrompt, RULES, SHAPE, sheetPrompt, type RunQuestion } from "./prompts.js";
 import { claudeBatch, claudeBatchResults, claudeInstant, ProviderError, zaiInstant, type Answer, type Ask } from "./providers.js";
@@ -33,8 +33,6 @@ function together<T>(fn: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try { const r = fn(); db.exec("COMMIT"); return r; } catch (e) { db.exec("ROLLBACK"); throw e; }
 }
-/** off: nobody can use it · test: only the app owner · on: every institute. Off until the owner changes it. */
-export const availability = (): "off" | "test" | "on" => { const v = one<{ value: string }>("SELECT value FROM platform_settings WHERE key = 'budget5_enabled'")?.value; return v === "test" || v === "on" ? v : "off"; };
 export const boxesOf = (testId: string) => json<MaskBox[]>(one<{ boxes: string }>("SELECT boxes FROM b5_tests WHERE test_id = ?", testId)?.boxes ?? null, []);
 export const paperHash = (sections: Section[]) => crypto.createHash("sha256").update(JSON.stringify(sections.flatMap((s) => s.questions)
   .map((q) => [q.id, q.type, q.text, q.options, q.correct_option, q.numeric_answer, q.marks, q.negative_marks, q.solution, q.rubric]))).digest("hex");

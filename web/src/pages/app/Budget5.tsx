@@ -8,7 +8,8 @@ import { MathText } from "../../components/MathText";
 import { Empty, ErrorBox, ErrorState, Loading, Modal, PageSkeleton, PageTitle, useApi } from "../../components/ui";
 import { useToast } from "../../components/toast";
 
-export interface B5Info { visible: boolean; chosen?: boolean; missing?: string | null; name?: string; text?: string; cap?: number; credits?: number; testing?: boolean }
+export interface B5Info { visible: boolean; chosen?: boolean; missing?: string | null; name?: string; text?: string; cap?: number; credits?: number; testing?: boolean;
+  /** Admins only. */ keys?: { claude: boolean; zai: { saved: boolean; last4: string | null; tested_at: string | null; test_error: string | null; shared: boolean } } | null }
 export const useBudget5 = () => useApi<B5Info>(DEMO ? null : "/budget5");
 /** Shows its content (the other modes' credit price) only while Budget ₹5 isn't the chosen mode. */
 export function Budget5Off({ children }: { children: ReactNode }) { const b = useBudget5(); return b.data?.visible && b.data.chosen ? null : <>{children}</>; }
@@ -24,23 +25,48 @@ function Picture({ path, alt, style }: { path: string; alt: string; style?: Reac
   return bad ? <span className="small muted">This picture couldn't be loaded.</span> : url ? <img src={url} alt={alt} style={{ width: "100%", display: "block", ...style }} /> : <span className="spinner" />;
 }
 
-/** The extra choice in Settings → Marking quality. */
-export function Budget5Option({ info, isAdmin, onChange }: { info: B5Info; isAdmin: boolean; onChange: () => void }) {
-  const toast = useToast(), [err, setErr] = useState<string | null>(null);
-  const pick = async () => { setErr(null); try { await api("/budget5/choose", { method: "PUT", body: { on: true } }); toast.success("Marking quality: Budget ₹5."); onChange(); } catch (e) { setErr((e as Error).message); } };
-  return (<>
+/** The extra choice in Settings → Marking quality, with the keys it needs. Picking it without them opens the key boxes. */
+export function Budget5Option({ info, isAdmin, claudeHint, onChange, onClaude }: { info: B5Info; isAdmin: boolean; claudeHint: string | null; onChange: (b: B5Info) => void; onClaude: (status: unknown) => void }) {
+  const toast = useToast(), [err, setErr] = useState<string | null>(null), [open, setOpen] = useState(false), [wanted, setWanted] = useState(false), [busy, setBusy] = useState(""), [claude, setClaude] = useState(""), [zai, setZai] = useState("");
+  const k = info.keys, ready = (b: B5Info) => !b.missing && !b.keys?.zai.test_error;
+  const choose = async () => { await api("/budget5/choose", { method: "PUT", body: { on: true } }); setWanted(false); onChange({ ...(await api<B5Info>("/budget5")) }); toast.success("Marking quality: Budget ₹5."); };
+  /** After a key is saved: show the new state, and switch to Budget ₹5 if that is what was asked for and everything works. */
+  const act = async (name: string, fn: () => Promise<B5Info>, done?: string) => { setErr(null); setBusy(name);
+    try { const b = await fn(); onChange(b); if (wanted && ready(b)) await choose(); else if (done && !b.keys?.zai.test_error) toast.success(done); } catch (e) { setErr((e as Error).message); } finally { setBusy(""); } };
+  const pick = () => { if (!ready(info)) { setWanted(true); setOpen(true); return; } setErr(null); choose().catch((e) => setErr((e as Error).message)); };
+  const box = (name: string, label: string, hint: string, value: string, set: (v: string) => void, save: () => void) =>
+    <form className="row wrap" onSubmit={(e) => { e.preventDefault(); save(); }}>
+      <input className="input grow" style={{ minWidth: 220 }} type="password" name={name} autoComplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" spellCheck={false} aria-label={label} placeholder={hint} value={value} onChange={(e) => set(e.target.value)} />
+      <button className="btn btn-primary" disabled={!value.trim() || !!busy}>{busy === name ? "Checking…" : "Save key"}</button></form>;
+  return (<div className="stack" style={{ gap: 8 }}>
     <label className={`mode-opt ${info.chosen ? "on" : ""}`}>
-      <input type="radio" name="ai-mode" checked={Boolean(info.chosen)} disabled={!isAdmin || Boolean(info.missing)} onChange={pick} />
+      <input type="radio" name="ai-mode" checked={Boolean(info.chosen)} disabled={!isAdmin || !!busy} onChange={pick} />
       <span className="grow"><b>{info.name}</b>{info.testing && <span className="badge amber" style={{ marginLeft: 6 }}>Testing: only you see this</span>}
-        <span className="small muted" style={{ display: "block" }}>{info.text}. Slower: results can take up to 24 hours. Answers the examiners don't agree on go to a teacher.</span>
+        <span className="small muted" style={{ display: "block" }}>{info.text}. Two AIs mark every sheet separately. Slower: results can take up to 24 hours. Answers the examiners don't agree on go to a teacher.</span>
         {info.missing && <span className="small" style={{ display: "block", color: "var(--red)" }}>{info.missing}.</span>}</span>
       <span className="small" style={{ whiteSpace: "nowrap" }}>max ₹{info.cap} per sheet</span>
-    </label><ErrorBox error={err} /></>);
+    </label>
+    {isAdmin && k && !open && <button type="button" className="btn btn-ghost btn-sm" style={{ alignSelf: "flex-start" }} onClick={() => setOpen(true)}>Budget ₹5 keys (Claude and Z.ai)</button>}
+    {isAdmin && k && open && <section className="card card-pad stack" aria-label="Budget ₹5 keys">
+      <div className="row between wrap"><b>Budget ₹5 keys</b><button type="button" className="btn btn-ghost btn-sm" onClick={() => { setOpen(false); setWanted(false); }}>Close</button></div>
+      {wanted && <p className="small" style={{ margin: 0 }}>Budget ₹5 switches on as soon as both keys work.</p>}
+      <div className="row between wrap"><b className="small">1. Claude key</b>{k.claude ? <span className="badge green">● {claudeHint ? `Saved ${claudeHint}` : "Included"}</span> : <span className="badge red">● No key</span>}</div>
+      <p className="small muted" style={{ margin: 0 }}>From platform.claude.com → API keys. Used by every marking mode.</p>
+      {box("b5-claude-key", "Claude key for Budget ₹5", k.claude ? "Paste a new key to replace this one" : "sk-ant-...", claude, setClaude, () => void act("b5-claude-key", async () => { onClaude(await api("/settings/ai", { method: "PUT", body: { key: claude } })); setClaude(""); return api<B5Info>("/budget5"); }, "Claude key saved."))}
+      <div className="row between wrap"><b className="small">2. Z.ai (GLM) key</b>{k.zai.shared ? <span className="badge green">● Included</span> : !k.zai.saved ? <span className="badge red">● No key</span> : k.zai.test_error ? <span className="badge red">● Not working …{k.zai.last4}</span> : k.zai.tested_at ? <span className="badge green">● Working …{k.zai.last4}</span> : <span className="badge amber">● Not tested …{k.zai.last4}</span>}</div>
+      <p className="small muted" style={{ margin: 0 }}>From z.ai → API keys. It is checked on a made-up page (a few paise, up to a minute), stored encrypted and never shown again. Your institute pays Z.ai directly.</p>
+      {box("b5-zai-key", "Z.ai key for Budget ₹5", k.zai.saved ? "Paste a new key to replace this one" : "Paste the Z.ai API key", zai, setZai, () => void act("b5-zai-key", async () => { const b = await api<B5Info>("/budget5/key", { method: "PUT", body: { key: zai } }); setZai(""); return b; }, "Z.ai key saved and working."))}
+      <ErrorBox error={k.zai.test_error} />
+      {k.zai.saved && <div className="row wrap">
+        <button type="button" className="btn btn-ghost btn-sm" disabled={!!busy} onClick={() => void act("test", () => api<B5Info>("/budget5/key/test", { body: {} }), "The Z.ai connection works.")}>{busy === "test" ? "Testing…" : "Test Z.ai"}</button>
+        <button type="button" className="btn btn-danger btn-sm" disabled={!!busy} onClick={() => { if (confirm("Remove the Z.ai key? Budget ₹5 stops working until a new one is added.")) { setWanted(false); void act("remove", () => api<B5Info>("/budget5/key", { method: "DELETE" }), "Z.ai key removed."); } }}>Remove Z.ai key</button></div>}
+    </section>}
+    <ErrorBox error={err} /></div>);
 }
 
 // ---- Providers (app owner) ----
 interface Provider { id: string; label: string; base_url: string | null; state: "ready" | "locked" | "unconfirmed"; note: string; saved: boolean; last4: string | null; enabled: boolean; readable: boolean; tested_at: string | null; test_error: string | null }
-interface Providers { availability: "off" | "test" | "on"; usd_inr: number; default_usd_inr: number; cap: number; roles: { role: string; model: string | null }[]; providers: Provider[] }
+interface Providers { availability: "off" | "test" | "own" | "on"; usd_inr: number; default_usd_inr: number; cap: number; roles: { role: string; model: string | null }[]; providers: Provider[] }
 const ROLE: Record<string, string> = { grader: "Main examiner", checker: "Second examiner", judge: "Disputed answers" };
 export function AiProviders() {
   const { user } = useAuth(), p = useApi<Providers>(user?.is_super_admin ? "/admin/providers" : null), toast = useToast();
@@ -55,8 +81,8 @@ export function AiProviders() {
     <PageTitle title="AI Providers" sub="Keys for Budget ₹5. They are stored encrypted, used only on the server, and never shown again." />
     <section className="card card-pad stack" style={{ marginBottom: 16 }}>
       <b>Budget ₹5</b>
-      <div className="row wrap" role="radiogroup" aria-label="Who can use Budget ₹5">{([["off", "Off"], ["test", "Testing: only me"], ["on", "On for every institute"]] as const).map(([v, label]) =>
-        <label key={v} className="row small" style={{ gap: 6 }}><input type="radio" name="b5-on" checked={d.availability === v} disabled={!!busy} onChange={() => { if (v !== "on" || confirm("Let teachers at every institute use Budget ₹5? Do this only after you are happy with the accuracy test.")) void act("on", () => api("/admin/budget5", { method: "PUT", body: { availability: v } }), () => `Budget ₹5: ${label}.`); }} />{label}</label>)}</div>
+      <div className="row wrap" role="radiogroup" aria-label="Who can use Budget ₹5">{([["off", "Off"], ["test", "Testing: only me"], ["own", "On: each institute adds its own Z.ai key"], ["on", "On: institutes without a key use mine"]] as const).map(([v, label]) =>
+        <label key={v} className="row small" style={{ gap: 6 }}><input type="radio" name="b5-on" checked={d.availability === v} disabled={!!busy} onChange={() => { if (v !== "on" || confirm("Let every institute use Budget ₹5 with your Z.ai key? You pay Z.ai for their marking. Do this only after you are happy with the accuracy test.")) void act("on", () => api("/admin/budget5", { method: "PUT", body: { availability: v } }), () => `Budget ₹5: ${label}.`); }} />{label}</label>)}</div>
       <div className="small muted">{d.roles.map((r) => `${ROLE[r.role] ?? r.role}: ${r.model ?? "teacher"}`).join(" · ")} · limit ₹{d.cap} per student</div>
       <form className="row wrap" onSubmit={(e) => { e.preventDefault(); void act("rate", () => api("/admin/budget5", { method: "PUT", body: { usd_inr: Number(rate) } }), (r) => { setRate(""); return `Rate saved: ₹${r.usd_inr} per dollar.`; }); }}>
         <label className="small">₹ per US dollar (now {d.usd_inr}) <input className="input input-sm" type="number" step="0.1" min={50} max={200} placeholder={String(d.default_usd_inr)} value={rate} onChange={(e) => setRate(e.target.value)} /></label>
