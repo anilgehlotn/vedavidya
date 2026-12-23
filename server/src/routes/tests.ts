@@ -4,13 +4,13 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { all, json, one, run, uid } from "../db.js";
 import { staff, requireRole } from "../auth.js";
-import { evaluateSheet, recheckAnswers, identifyPages, AiError, aiModeOf, aiProblem, modelFor, markingCapUsd, spentUsd, recheckTokens, settlesDoubts, MODELS, INR_PER_USD, type PagePart } from "../ai/claude.js";
+import { evaluateSheet, recheckAnswers, identifyPages, AiError, aiModeOf, aiProblem, modelFor, markingCapUsd, spentUsd, recheckTokens, settlesDoubts, markingTokens, MODELS, INR_PER_USD, type PagePart } from "../ai/claude.js";
 import sharp from "sharp";
 import { groupPages } from "../lib/sheetmap.js";
 import { CreditError } from "../lib/credits.js";
 import { storage } from "../lib/storage.js";
 import { log } from "../lib/log.js";
-import { enqueueJob, latestJob, PermanentError, registerJob, stage, checkStopped } from "../lib/jobs.js";
+import { jobContext, enqueueJob, latestJob, PermanentError, registerJob, stage, checkStopped } from "../lib/jobs.js";
 import { createDocument, deleteDocuments, documentPages, documentsOfTest, getDocument, onDocumentReady } from "../lib/documents.js";
 import { FileProblem } from "../lib/files.js";
 import { takeUploads } from "./uploads.js";
@@ -697,14 +697,33 @@ export function mergeSecondCheck(ev: SheetEvaluation, second: SheetRecheck | nul
 // ---- D6 grading: chunks for long or doubtful sheets, and the strict per-question shape ----
 const WHOLE_SHEET_PAGES = 12, CHUNK_PAGES = 8;
 const CONF = { low: 0, medium: 1, high: 2 } as const;
+/** Marks these pages in one request. A reply that came out too long is cut off and can't be used, so the pages are then marked
+ *  once more in two halves (a single page: once more as it is) with less thinking, within what is left of the cost cap. */
+async function markPages(orgId: string, paper: Paper, files: string[], part?: { first: number; total: number }): Promise<{ ev: SheetEvaluation; split: boolean }> {
+  const read = async (fs: string[], p?: { first: number; total: number }, limits?: { effort: "medium"; maxTokens: number }) => {
+    const ev = await evaluateSheet(orgId, paper, fs, p, limits);
+    if (!Array.isArray(ev?.questions)) throw new AiError("Claude's answer couldn't be read. Please try again.", true, false, "AI_BAD_OUTPUT");
+    return ev;
+  };
+  try { return { ev: await read(files, part), split: false }; }
+  catch (e) {
+    if ((e as AiError)?.code !== "AI_TOO_LONG") throw e;
+    const first = part?.first ?? 1, total = part?.total ?? files.length, n = files.length, size = n < 2 ? 1 : Math.min(n - 1, Math.ceil((n + 1) / 2)); // the halves share a page, so an answer across the break is seen whole
+    const parts = n < 2 ? [0] : [0, n - size], capped = ["mixed", "budget"].includes(aiModeOf(orgId)), maxTokens = capped ? markingTokens(orgId, total, parts.length) : 64_000;
+    if (maxTokens < 8_000) throw e; // no money left for a useful try
+    log.warn("marking.too_long", { job: jobContext()?.job.id, pages: n, parts: parts.length, max_tokens: maxTokens });
+    stage(`marking again in ${parts.length > 1 ? "smaller parts" : "a shorter form"} (the AI's reply was too long)`);
+    const evs: SheetEvaluation[] = [];
+    for (const at of parts) { checkStopped(); evs.push(await read(files.slice(at, at + size), n < 2 ? part : { first: first + at, total }, { effort: "medium", maxTokens })); }
+    return { ev: evs.length > 1 ? mergeParts(evs) : evs[0], split: evs.length > 1 };
+  }
+}
 /** Marks a sheet in chunks of `size` pages (each overlapping the next by one page, so answers crossing a break are seen whole once). */
 async function gradeInChunks(orgId: string, paper: Paper, files: string[], size: number): Promise<SheetEvaluation> {
   const parts: SheetEvaluation[] = [];
   for (let start = 0; start < files.length; start += Math.max(1, size - 1)) {
     const slice = files.slice(start, start + size);
-    const part = await evaluateSheet(orgId, paper, slice, { first: start + 1, total: files.length });
-    if (!Array.isArray(part?.questions)) throw new AiError("Claude's answer couldn't be read. Please try again.", true, false, "AI_BAD_OUTPUT");
-    parts.push(part);
+    parts.push((await markPages(orgId, paper, slice, { first: start + 1, total: files.length })).ev);
     if (start + size >= files.length) break;
   }
   return mergeParts(parts);
@@ -773,10 +792,10 @@ async function runEvaluation(attemptId: string) {
     let ev: SheetEvaluation, grading: "whole" | "chunked" | "whole+chunked";
     if (files.length > WHOLE_SHEET_PAGES) { ev = await gradeInChunks(t.org_id, paper!, files, CHUNK_PAGES); grading = "chunked"; }
     else {
-      ev = await evaluateSheet(t.org_id, paper!, files);
-      if (!Array.isArray(ev?.questions)) throw new AiError("Claude's answer couldn't be read. Please try again.", true, false, "AI_BAD_OUTPUT");
+      const first = await markPages(t.org_id, paper!, files); ev = first.ev;
       const tried = ev.questions.filter((q) => q.attempted);
-      if (files.length >= 2 && tried.length && tried.filter((q) => q.confidence === "low").length / tried.length >= 0.5
+      if (first.split) grading = "chunked";
+      else if (files.length >= 2 && tried.length && tried.filter((q) => q.confidence === "low").length / tried.length >= 0.5
         && (!capped || spentUsd() * 3 <= markingCapUsd(files.length) * 0.7)) { // marking in parts costs about twice the first marking
         stage("marking again in parts (handwriting was unclear)");
         const again = await gradeInChunks(t.org_id, paper!, files, Math.max(1, Math.ceil(files.length / 2)));

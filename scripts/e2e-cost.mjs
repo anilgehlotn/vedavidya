@@ -59,6 +59,18 @@ for (const [i, [name, m, pages]] of cases.entries()) {
     console.log(`  Budget, Sonnet decides ${on ? "on" : "off"}: Rs ${cost.toFixed(2)} (Sonnet ${sonnet.toFixed(2)}), ${sent} answers sent to Sonnet, ${left} for the teacher`);
     ok(a.status === "evaluated" && cost <= CAP, "marked within the cap"); ok(on ? left === 0 && (sent === 0) === (sonnet === 0) && sent < 29 : sonnet === 0 && sent === 0, on ? "only doubtful answers go to Sonnet and none are left to check" : "off: Sonnet isn't used"); }
   await call("PUT", "/settings/ai/mode", { token: tok, body: { mode: "mixed" } }); ok((await call("GET", "/settings/ai", { token: tok })).data.settle_doubts === false, "it applies only to Budget"); }
+// A reply that is too long is cut off: the sheet is marked again in two halves by itself, still within the cap.
+{ await call("PUT", "/settings/ai/mode", { token: tok, body: { mode: "budget" } });
+  for (const [who, pages, cut, want] of [["Student 5", 8, 1, "evaluated"], ["Student 1", 4, 1, "evaluated"], ["Student 5", 8, 9, "failed"]]) {
+    const id = atts.find((a) => a.student_name === who).id, before = await bill(), n0 = (await (await fetch(`${MOCK}/__stats`)).json()).tooLong ?? 0; await mode({ thinking: 250, lowConfidence: false, tooLong: cut });
+    await call("POST", `/tests/${test}/evaluate`, { token: tok, body: { attempt_ids: [id] } });
+    let a; for (let k = 0; k < 150; k++) { a = (await call("GET", `/attempts/${id}`, { token: tok })).data; if (a.status !== "evaluating") break; await new Promise((r) => setTimeout(r, 300)); }
+    await mode({ tooLong: 0 }); const cost = sum(await bill()) - sum(before), cap = CAP * Math.max(1, pages / 4), n = (await (await fetch(`${MOCK}/__stats`)).json()).tooLong - n0;
+    console.log(`  ${pages} pages, ${cut} repl${cut > 1 ? "ies" : "y"} too long: ${a.status}, Rs ${cost.toFixed(2)}`);
+    ok(a.status === want && cost <= cap, `too long (${pages} pages, ${cut}): ${a.status} ${a.error ?? ""}, Rs ${cost.toFixed(2)} of ${cap}`);
+    if (want === "evaluated") ok(a.evaluation.meta.grading === "chunked" && a.evaluation.questions.length === 29 && a.evaluation.questions.every((q) => q.location.page <= pages), "marked in halves, every question once, real page numbers");
+    else ok(n === 2 && /too long/.test(a.error), `gives up after one more try instead of paying again and again (${n})`); }
+  await call("PUT", "/settings/ai/mode", { token: tok, body: { mode: "mixed" } }); }
 const items = (await call("GET", "/settings/ai/usage", { token: tok })).data.items;
 ok(items.every((i) => /haiku-5-5|sonnet-5-6/.test(i.model)), `only Haiku and Sonnet 5.6 were used (${items.map((i) => i.model).join(", ")})`);
 await fetch(`${MOCK}/__reset`, { method: "POST" });

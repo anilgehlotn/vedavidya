@@ -140,6 +140,8 @@ function streamText(res, model, text, body) {
   const input = 300 + parts.reduce((t, b) => t + (b.type === "text" ? Math.ceil(b.text.length / 3) : 3700), 0);
   const questions = (text.match(/"question_id"/g) ?? []).length;
   let output = Math.ceil(text.length / 3) + questions * (mode.thinking ?? 250), stop = "end_turn";
+  // Test control: the next mode.tooLong markings of a sheet "think" until they are cut off.
+  if (mode.tooLong > 0 && parts.some((b) => /one student's answer sheet/.test(b.text ?? ""))) { mode.tooLong--; output = (body?.max_tokens ?? 64000) + 1; stats.tooLong = (stats.tooLong ?? 0) + 1; }
   if (body?.max_tokens && output > body.max_tokens) { output = body.max_tokens; stop = "max_tokens"; text = text.slice(0, 200); }
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", "request-id": "req_mock" });
   const ev = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);

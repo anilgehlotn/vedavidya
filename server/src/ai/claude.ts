@@ -72,6 +72,11 @@ export function recheckTokens(budgetUsd: number, pages: Omit<PagePart, "n">[], k
   const input = pages.reduce((t, x) => t + (/\.pdf$/i.test(x.file) ? PDF_TOKENS : Math.ceil(PAGE_TOKENS * ((x.bottom ?? 1) - (x.top ?? 0))) + (x.top === undefined ? 0 : 60)), 0) + Math.ceil(keyChars / 2.5) + 2500; // + instructions and answer format
   return Math.floor((budgetUsd - (input * p.in) / 1e6) / (p.out / 1e6));
 }
+/** The most output tokens each of `parts` more markings may use, so that together they stay within what is left of the sheet's cap. */
+export function markingTokens(orgId: string, pages: number, parts: number) {
+  const p = PRICES[modelFor(orgId, "marking") ?? MODELS.haiku] ?? PRICES[MODELS.sonnet], left = markingCapUsd(pages) - spentUsd(), input = ((Math.ceil(pages / parts) + 1) * PAGE_TOKENS + 15_000) * p.in / 1e6;
+  return Math.min(64_000, Math.floor((left / parts - input) / (p.out / 1e6)));
+}
 /** The model for a job, or null when the job is switched off in this mode (re-checks outside "mixed"). */
 export const modelFor = (orgId: string, task: AiTask) => AI_MODES[aiModeOf(orgId)][task];
 // Server-side refusal fallback is available on these models (not on Haiku).
@@ -380,14 +385,15 @@ const GRADING_RULES =
  * Marks one student's sheet. With `part`, these files are only some pages of a longer sheet (chunked grading):
  * pages keep their real numbers, and questions whose answers aren't on these pages come back as not attempted.
  */
-export async function evaluateSheet(orgId: string, paper: MarkingPaper, files: string[], part?: { first: number; total: number }) {
+export async function evaluateSheet(orgId: string, paper: MarkingPaper, files: string[], part?: { first: number; total: number }, limits: { effort?: "medium"; maxTokens?: number } = {}) {
   if (!files.length) throw new AiError("No pages uploaded for this student.", false, false, "NO_PAGES");
   // Number every page so the model can say where each answer is (for drawing ticks and marks on the sheet).
   const first = part?.first ?? 1;
   const blocks = (await fileBlocks(files)).flatMap((b, i) => [{ type: "text" as const, text: b.type === "image" ? `Page ${first + i}:` : `Pages from file ${first + i} (PDF):` }, b]);
   return structured<import("./schemas.js").SheetEvaluation>(orgId, {
     task: "marking",
-    effort: "high",
+    effort: limits.effort ?? "high",
+    maxTokens: limits.maxTokens,
     format: zodOutputFormat(SheetEvaluation),
     system: GRADING_RULES +
       "For every question also give its location on the pages: the page where the answer ends, the answer's top and bottom, " +
