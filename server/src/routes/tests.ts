@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { all, json, one, run, uid } from "../db.js";
 import { staff, requireRole } from "../auth.js";
-import { evaluateSheet, recheckAnswers, identifyPages, AiError, aiModeOf, aiProblem, modelFor, markingCapUsd, spentUsd, recheckTokens, INR_PER_USD } from "../ai/claude.js";
+import { evaluateSheet, recheckAnswers, identifyPages, AiError, aiModeOf, aiProblem, modelFor, markingCapUsd, spentUsd, recheckTokens, settlesDoubts, MODELS, INR_PER_USD, type PagePart } from "../ai/claude.js";
 import sharp from "sharp";
 import { groupPages } from "../lib/sheetmap.js";
 import { CreditError } from "../lib/credits.js";
@@ -610,7 +610,7 @@ export function doubtfulQuestions(ev: SheetEvaluation, questions: Question[], ot
 
 /** As many doubtful answers as `budgetUsd` pays for: unclear handwriting first, then answers the two reads marked
  *  differently, then the most marks lost, then the longest. `maxTokens` holds the request to that budget. Null when not even one fits. */
-export function fitSecondCheck(ev: SheetEvaluation, ids: string[], questions: Question[], files: string[], budgetUsd: number, other?: OtherRead) {
+export function fitSecondCheck(ev: SheetEvaluation, ids: string[], questions: Question[], files: string[], budgetUsd: number, other?: OtherRead, cut = false): { ids: string[]; pages: PagePart[]; maxTokens: number } | null {
   const first = new Map(ev.questions.map((q) => [q.question_id, q]));
   const byId = new Map(questions.map((q) => [q.id, q]));
   const rank = (id: string) => { const qe = first.get(id), q = byId.get(id); const lost = (q?.marks ?? 0) - (qe?.marks_awarded ?? 0);
@@ -619,7 +619,7 @@ export function fitSecondCheck(ev: SheetEvaluation, ids: string[], questions: Qu
   // Room to think about and write up each answer; a one-mark answer needs less.
   const need = (id: string) => { const m = byId.get(id)?.marks ?? 1; return m <= 1 ? 600 : m <= 2 ? 800 : 1000; };
   for (let n = ranked.length; n > 0; n--) {
-    const pick = ranked.slice(0, n), pages = pagesFor(ev, pick, files);
+    const pick = ranked.slice(0, n), pages = cut ? partsFor(ev, pick, files) : pagesFor(ev, pick, files);
     const maxTokens = Math.min(64000, recheckTokens(budgetUsd, pages, JSON.stringify(pick.map((id) => byId.get(id))).length));
     if (maxTokens >= 800 + pick.reduce((t, id) => t + need(id), 0)) return { ids: pick, pages, maxTokens };
   }
@@ -639,6 +639,35 @@ export function pagesFor(ev: SheetEvaluation, ids: string[], files: string[]): {
     for (const n of qe.annotations ?? []) want.add(Math.round(n.page));
   }
   return all.filter((p) => want.has(p.n));
+}
+
+/** Only the parts of the pages where these answers are, with some room around them (parts that touch are joined).
+ *  Whole pages when an answer's place isn't known, since it could be anywhere. */
+export function partsFor(ev: SheetEvaluation, ids: string[], files: string[]): PagePart[] {
+  const all = files.map((file, i) => ({ n: i + 1, file })), room = 0.07, on = new Map<number, [number, number][]>();
+  if (files.some((f) => /\.pdf$/i.test(f))) return all;
+  const add = (n: number, a: number, b: number) => on.set(n, [...(on.get(n) ?? []), [Math.max(0, a), Math.min(1, b)]]);
+  for (const qe of ev.questions.filter((q) => ids.includes(q.question_id))) {
+    const l = qe.location, page = Math.round(l?.page ?? 0);
+    if (!qe.attempted || page < 1 || page > files.length || !(l.top >= 0 && l.bottom <= 1 && l.bottom > l.top)) return all;
+    add(page, l.top - room, l.bottom + room);
+    if (l.top < 0.12 && page > 1) add(page - 1, 0.6, 1); // it may have started at the end of the page before
+  }
+  return [...on].sort((a, b) => a[0] - b[0]).flatMap(([n, spans]) => {
+    const out: [number, number][] = [];
+    for (const [a, b] of spans.sort((x, y) => x[0] - y[0])) { const last = out.at(-1); if (last && a <= last[1]) last[1] = Math.max(last[1], b); else out.push([a, b]); }
+    return out.map(([top, bottom]) => ({ n, file: files[n - 1], top, bottom }));
+  });
+}
+
+/** Budget mode with Sonnet deciding: its mark replaces Haiku's and nothing is left for the teacher. Only an answer Sonnet
+ *  didn't return, or couldn't find although Haiku gave it marks, still needs a look. */
+export function settleDoubts(ev: SheetEvaluation, second: SheetRecheck | null, ids: string[], questions: Question[]) {
+  mergeSecondCheck(ev, second, ids, questions);
+  const sure = new Map((second?.questions ?? []).map((q) => [q.question_id, q.confidence]));
+  for (const qe of ev.questions as CheckedQ[]) if (ids.includes(qe.question_id) && (qe.second_check === "agreed" || qe.second_check === "changed")) {
+    qe.needs_review = false; qe.check_note = ""; qe.confidence = sure.get(qe.question_id) ?? qe.confidence;
+  }
 }
 
 /** Merges the second marking into the first. Returns how many answers now need the teacher. */
@@ -764,6 +793,7 @@ async function runEvaluation(attemptId: string) {
     // The low-cost model reads the whole sheet once more, on its own (about Rs 0.5). Where its two reads differ, one of them
     // is wrong: those answers go to the stronger model first.
     let other: OtherRead | undefined;
+    const settle = settlesDoubts(t.org_id);
     if (modelFor(t.org_id, "recheck") && capped && grading === "whole" && spentUsd() * 2 <= markingCapUsd(files.length) * 0.4) {
       stage("reading the sheet a second time");
       try {
@@ -773,13 +803,16 @@ async function runEvaluation(attemptId: string) {
       } catch (e) { if ((e as AiError)?.code === "JOB_TIMEOUT") throw e; log.warn("marking.second_read_failed", { attempt: attemptId, code: (e as AiError)?.code, message: (e as Error)?.message }); }
       checkStopped();
     }
-    const doubtful = modelFor(t.org_id, "recheck") ? doubtfulQuestions(ev, questions, other) : [];
+
     // Budget mode has no second check: every answer the model wasn't sure of goes to the teacher instead.
     if (aiModeOf(t.org_id) === "budget") for (const qe of ev.questions as CheckedQ[]) {
       const q = questions.find((x) => x.id === qe.question_id);
       if (q && !qe.needs_review && unsure(qe, q)) { qe.needs_review = true; qe.check_note = "The AI wasn't fully sure about this answer. Please check."; }
     }
-    const fit = doubtful.length ? fitSecondCheck(ev, doubtful, questions, files, markingCapUsd(files.length) - spentUsd(), other) : null;
+    // Budget mode may let Sonnet decide exactly those answers (settlesDoubts); it then sees only the part of the page they are on.
+    const doubtful = settle ? (ev.questions as CheckedQ[]).filter((q) => q.needs_review && questions.some((x) => x.id === q.question_id)).map((q) => q.question_id)
+      : modelFor(t.org_id, "recheck") ? doubtfulQuestions(ev, questions, other) : [];
+    const fit = doubtful.length ? fitSecondCheck(ev, doubtful, questions, files, markingCapUsd(files.length) - spentUsd(), other, settle) : null;
     // Doubtful answers beyond the cost cap aren't checked twice; the ones the AI was unsure of go to the teacher.
     for (const qe of ev.questions as CheckedQ[]) {
       const q = questions.find((x) => x.id === qe.question_id);
@@ -802,13 +835,13 @@ async function runEvaluation(attemptId: string) {
       }
       // The second check only improves the result: if it fails, the first marking stands (and the reason is logged).
       catch (e) { if ((e as AiError)?.code === "JOB_TIMEOUT") throw e; log.warn("marking.second_check_failed", { attempt: attemptId, code: (e as AiError)?.code, message: (e as Error)?.message }); }
-      mergeSecondCheck(ev, second, doubtful, questions);
+      (settle ? settleDoubts : mergeSecondCheck)(ev, second, doubtful, questions);
     }
     log.info("marking.cost", { attempt: attemptId, org: t.org_id, inr: Math.round(spentUsd() * INR_PER_USD * 100) / 100, cap_inr: Math.round(markingCapUsd(files.length) * INR_PER_USD * 100) / 100, pages: files.length, doubtful: doubtful.length, checked: fit?.ids.length ?? 0 });
     const score = scoreEvaluation(ev, questions);
     // Keep what the AI gave (and which model), so later teacher changes can be compared with it.
     for (const qe of ev.questions as (CheckedQ & { ai_marks?: number })[]) qe.ai_marks = qe.marks_awarded;
-    (ev as SheetEvaluation & { meta?: unknown }).meta = { model: modelFor(t.org_id, "marking"), recheck_model: modelFor(t.org_id, "recheck"), marked_at: new Date().toISOString(), grading, pages: files.length };
+    (ev as SheetEvaluation & { meta?: unknown }).meta = { model: modelFor(t.org_id, "marking"), recheck_model: settle ? MODELS.sonnet : modelFor(t.org_id, "recheck"), marked_at: new Date().toISOString(), grading, pages: files.length };
     withD6(ev);
     checkStopped(); // a try that ran out of time must not save over a newer one
     stage("saving");

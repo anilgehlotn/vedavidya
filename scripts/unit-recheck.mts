@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "vv-recheck-"));
-const { doubtfulQuestions, fitSecondCheck, pagesFor, mergeSecondCheck } = await import("../server/src/routes/tests.js");
+const { doubtfulQuestions, fitSecondCheck, pagesFor, mergeSecondCheck, partsFor, settleDoubts } = await import("../server/src/routes/tests.js");
 let pass = 0, fail = 0;
 const ok = (c: unknown, m: string) => { if (c) pass++; else { fail++; console.log("  ✗", m); } };
 const q = (id: string, marks: number, type = "short") => ({ id, type, marks, negative_marks: 0, text: "", options: [], rubric: [], topic: "", solution: "" }) as any;
@@ -14,6 +14,16 @@ const ev = (...qs: any[]) => ({ questions: qs, strengths: [], gaps: [], overall_
 const filler = [q("pad", 30)], pad = e("pad", 30, 30); // keeps the total away from the pass mark
 const doubt = (qu: any, ans: any) => doubtfulQuestions(ev(ans, pad), [qu, ...filler]).includes(qu.id);
 
+// ---- Budget mode with Sonnet deciding: only the cut-out answers are sent, and nothing is left to check
+{ const at = (page: number, top: number, bottom: number) => ({ location: { page, top, bottom, mark_x: 0, mark_y: 0 } }), F = ["1.jpg", "2.jpg", "3.jpg", "4.jpg"], r = (v: any) => JSON.stringify(v.map((p: any) => [p.n, +(p.top ?? 0).toFixed(2), +(p.bottom ?? 1).toFixed(2)]));
+  ok(r(partsFor(ev(e("a", 2, 1, at(3, 0.4, 0.5)), e("b", 2, 1, at(1, 0.4, 0.5))), ["a"], F)) === "[[3,0.33,0.57]]", "only the doubtful answer is cut out");
+  ok(r(partsFor(ev(e("a", 2, 1, at(3, 0.3, 0.4)), e("b", 2, 1, at(3, 0.45, 0.6))), ["a", "b"], F)) === "[[3,0.23,0.67]]", "answers next to each other are sent as one piece");
+  ok(r(partsFor(ev(e("a", 5, 1, at(2, 0.05, 0.3))), ["a"], F)) === "[[1,0.6,1],[2,0,0.37]]", "an answer at the top of a page brings the end of the page before");
+  ok([at(0, 0, 0), at(9, 0.1, 0.2), at(2, 0.5, 0.4)].every((l) => partsFor(ev(e("a", 2, 1, l)), ["a"], F).length === 4), "whole pages when its place isn't known");
+  const flag = { needs_review: true, check_note: "x", confidence: "low" }, x = ev(e("a", 3, 1, flag), e("b", 3, 2, flag), e("c", 3, 2, flag), e("d", 3, 2, flag), e("z", 3, 3)), qs = ["a", "b", "c", "d", "z"].map((k) => q(k, 3)), b = (id: string, m: number, o = {}) => ({ question_id: id, attempted: true, marks_awarded: m, confidence: "low", feedback: "s", mistake_type: "none", mistake_note: "", steps: [], ...o });
+  settleDoubts(x, { questions: [b("a", 3), b("b", 2), b("c", 0, { attempted: false })] } as any, ["a", "b", "c", "d"], qs); const [A, B, C, D, Z] = x.questions as any[];
+  ok(A.marks_awarded === 3 && A.first_marks === 1 && !A.needs_review && !A.check_note, "Sonnet's mark is final, also when far from Haiku's"); ok(B.marks_awarded === 2 && !B.needs_review, "agreeing clears the flag too");
+  ok(C.marks_awarded === 2 && C.needs_review && D.needs_review, "an answer Sonnet didn't find or return keeps its mark and is still shown"); ok(Z.marks_awarded === 3 && !Z.second_check, "sure answers are left alone"); }
 ok(doubt(q("a", 1, "mcq"), e("a", 1, 0, { confidence: "medium" })), "any doubt makes an answer a candidate for the second check");
 ok(doubt(q("a", 2), e("a", 2, 1)), "marks lost on a short, clearly read answer are checked");
 ok(doubt(q("a", 3), e("a", 3, 3)), "full marks on a longer written answer are checked (a wrong part is easily missed)");

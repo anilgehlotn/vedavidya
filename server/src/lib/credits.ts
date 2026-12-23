@@ -43,6 +43,11 @@ const modeOf = (orgId: string): Mode => {
   const m = one<{ ai_mode: string | null }>("SELECT ai_mode FROM orgs WHERE id = ?", orgId)?.ai_mode;
   return m === "budget" || m === "sonnet" || m === "opus" ? m : "mixed";
 };
+/** With Sonnet deciding the doubtful answers, a Budget sheet uses the same models as a Mixed one, so it costs the same. */
+export const markingMultiplier = (orgId: string, mode: Mode = modeOf(orgId)) => {
+  const settles = mode === "budget" && one<{ v: number | null }>("SELECT settle_doubts v FROM orgs WHERE id = ?", orgId)?.v === 1, m = modeMultipliers();
+  return settles ? Math.max(m.budget, m.mixed) : m[mode];
+};
 export const platformMonthlyFree = () => Number(setting("monthly_free") ?? DEFAULT_MONTHLY_FREE);
 export function setPlatformSettings(p: { prices?: Partial<Record<CreditAction, number>>; monthly_free?: number; mode_multipliers?: Partial<Record<Mode, number>> }) {
   if (p.mode_multipliers) run("INSERT INTO platform_settings (key, value) VALUES ('mode_multipliers', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify({ ...modeMultipliers(), ...p.mode_multipliers }));
@@ -62,7 +67,7 @@ export function priceOf(orgId: string, action: CreditAction, units = 1, pages = 
   const base = prices()[action];
   if (action !== "mark_sheet") return round(Math.max(0, base * units));
   const extra = pages > 8 ? Math.ceil((pages - 8) / 8) : 0;
-  return round(Math.max(0, (base + extra) * modeMultipliers()[modeOf(orgId)] * units));
+  return round(Math.max(0, (base + extra) * markingMultiplier(orgId) * units));
 }
 /** What each action costs this institute right now (marking: per sheet of up to 8 pages). */
 export const orgPrices = (orgId: string) =>

@@ -49,6 +49,16 @@ for (const [i, [name, m, pages]] of cases.entries()) {
   ok(cost > 0 && cost <= cap, `${name}: Rs ${cost.toFixed(2)} is within the Rs ${cap} cap`);
   ok(qs.every((x) => x.confidence !== "low" || x.second_check || x.needs_review), `${name}: no unclear answer slips through (double-checked or sent to the teacher)`);
 }
+// Budget mode, one sheet with everything unclear: first the teacher decides, then Sonnet (Settings → Let Sonnet decide doubtful answers).
+{ await call("PUT", "/settings/ai/mode", { token: tok, body: { mode: "budget" } }); const id = atts.find((a) => a.student_name === "Student 2").id;
+  for (const on of [false, true]) {
+    const st = (await call("PUT", "/settings/ai/settle", { token: tok, body: { on } })).data; ok(st.settle_doubts === on && Boolean(st.models.recheck) === on, `the switch is ${on ? "on" : "off"}`);
+    const before = await bill(); await mode({ thinking: 250, lowConfidence: false }); await call("POST", `/tests/${test}/evaluate`, { token: tok, body: { attempt_ids: [id] } });
+    let a; for (let k = 0; k < 150; k++) { a = (await call("GET", `/attempts/${id}`, { token: tok })).data; if (a.status !== "evaluating") break; await new Promise((r) => setTimeout(r, 300)); }
+    const after = await bill(), qs = a.evaluation?.questions ?? [], cost = sum(after) - sum(before), sonnet = sum(after, "recheck") - sum(before, "recheck"), left = qs.filter((x) => x.needs_review).length, sent = qs.filter((x) => x.second_check).length;
+    console.log(`  Budget, Sonnet decides ${on ? "on" : "off"}: Rs ${cost.toFixed(2)} (Sonnet ${sonnet.toFixed(2)}), ${sent} answers sent to Sonnet, ${left} for the teacher`);
+    ok(a.status === "evaluated" && cost <= CAP, "marked within the cap"); ok(on ? left === 0 && (sent === 0) === (sonnet === 0) && sent < 29 : sonnet === 0 && sent === 0, on ? "only doubtful answers go to Sonnet and none are left to check" : "off: Sonnet isn't used"); }
+  await call("PUT", "/settings/ai/mode", { token: tok, body: { mode: "mixed" } }); ok((await call("GET", "/settings/ai", { token: tok })).data.settle_doubts === false, "it applies only to Budget"); }
 const items = (await call("GET", "/settings/ai/usage", { token: tok })).data.items;
 ok(items.every((i) => /haiku-5-5|sonnet-5-6/.test(i.model)), `only Haiku and Sonnet 5.6 were used (${items.map((i) => i.model).join(", ")})`);
 await fetch(`${MOCK}/__reset`, { method: "POST" });

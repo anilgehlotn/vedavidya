@@ -1,7 +1,7 @@
 // Centres & batches, students, staff, notices and settings.
 import { Budget5Option, useBudget5 } from "./Budget5";
 import { CreditsPanel, useCredits } from "./Credits";
-import { useState, type FormEvent } from "react";
+import { Fragment, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, csvCell, fmtDate, setToken } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
@@ -275,7 +275,7 @@ export function Settings() {
 }
 
 type AiMode = "mixed" | "budget" | "sonnet" | "opus";
-interface AiStatus { demo: boolean; configured: boolean; own_key: boolean; platform_available: boolean; hint: string | null; mode: AiMode; models: Record<string, string | null> }
+interface AiStatus { demo: boolean; configured: boolean; own_key: boolean; platform_available: boolean; hint: string | null; mode: AiMode; settle_doubts: boolean; models: Record<string, string | null> }
 interface AiUsage { month: string; total_usd: number; sheets_marked: number; usd_per_sheet: number | null; items: { task: string; label: string; model: string; calls: number; usd: number }[] }
 const INR = 95; // approximate rupees per US dollar, for the estimate only
 const inr = (usd: number) => `₹${(usd * INR).toLocaleString("en-IN", { maximumFractionDigits: usd * INR < 10 ? 2 : 0 })}`;
@@ -301,6 +301,11 @@ function AiModeCard({ isAdmin, status, onChange }: { isAdmin: boolean; status: A
       onChange(await api<AiStatus>("/settings/ai/mode", { method: "PUT", body: { mode } })); toast.success(`Marking quality: ${MODES.find((m) => m.id === mode)!.title.replace(" (recommended)", "")}.`); }
     catch (e) { setErr((e as Error).message); }
   };
+  const settle = async (on: boolean) => {
+    setErr(null);
+    try { onChange(await api<AiStatus>("/settings/ai/settle", { method: "PUT", body: { on } })); credits.reload(true); toast.success(on ? "Sonnet now decides doubtful answers." : "Doubtful answers now come to you."); }
+    catch (e) { setErr((e as Error).message); }
+  };
   const u = usage.data;
   const b5 = useBudget5(), b5On = Boolean(b5.data?.visible && b5.data.chosen);
   return (
@@ -308,13 +313,17 @@ function AiModeCard({ isAdmin, status, onChange }: { isAdmin: boolean; status: A
       <b>Marking quality and cost</b>
       <div className="stack" style={{ gap: 8 }}>
         {MODES.map((m) => (
-          <label key={m.id} className={`mode-opt ${status.mode === m.id && !b5On ? "on" : ""}`}>
+          <Fragment key={m.id}><label className={`mode-opt ${status.mode === m.id && !b5On ? "on" : ""}`}>
             <input type="radio" name="ai-mode" checked={status.mode === m.id && !b5On} disabled={!isAdmin || status.demo} onChange={() => pick(m.id)} />
-            <span className="grow"><b>{m.title}</b><span className="small muted" style={{ display: "block" }}>{m.desc}</span></span>
+            <span className="grow"><b>{m.title}</b><span className="small muted" style={{ display: "block" }}>{m.id === "budget" && status.settle_doubts ? "Low cost. Haiku marks every sheet, Sonnet reads papers and decides only the answers Haiku isn't sure of." : m.desc}</span></span>
             <span className="small" style={{ whiteSpace: "nowrap" }}>{onCredits
               ? (credits.data ? `${credits.data.mark_by_mode[m.id]} credit${credits.data.mark_by_mode[m.id] === 1 ? "" : "s"} per sheet` : "")
-              : m.cost}</span>
+              : m.id === "budget" && status.settle_doubts ? "max ₹10 per sheet" : m.cost}</span>
           </label>
+          {m.id === "budget" && status.mode === "budget" && !b5On && !status.demo && <label className="row small" style={{ gap: 10, padding: "0 14px 4px 44px", alignItems: "flex-start", cursor: "pointer" }}>
+            <input type="checkbox" style={{ marginTop: 3 }} checked={status.settle_doubts} disabled={!isAdmin} onChange={(e) => void settle(e.target.checked)} />
+            <span><b>Let Sonnet decide doubtful answers</b><span className="muted" style={{ display: "block" }}>When Haiku isn't sure, only that answer goes to Sonnet and its mark is final, so you rarely get "to check" answers. Costs about ₹1 more for each doubtful answer.</span></span>
+          </label>}</Fragment>
         ))}
         {b5.data?.visible && !status.demo && <Budget5Option info={b5.data} isAdmin={isAdmin} claudeHint={status.own_key ? status.hint : null} onChange={(b) => b5.setData(b)} onClaude={(s) => { onChange(s as AiStatus); void refresh(); }} />}
       </div>

@@ -1089,7 +1089,9 @@ section("AI grading (D6): strict shape, long sheets in chunks, doubtful sheets r
   await fetch(`${MOCK}/__mode`, { method: "POST", body: JSON.stringify({ lowConfidence: false }) });
   const doubt = (await call("GET", `/attempts/${aDoubt}`, { token: teacher })).data;
   ok(doubt.evaluation.meta.grading === "whole+chunked", `low confidence triggers chunked re-marking (${doubt.evaluation.meta.grading})`);
-  ok(doubt.evaluation.questions.filter((q) => q.confidence === "high").length > doubt.evaluation.questions.length / 2, "surer answers from the re-marking are kept");
+  // Answers the later second check changed carry that check's confidence (low in this test), so they say nothing about the re-marking.
+  const kept = doubt.evaluation.questions.filter((q) => q.second_check !== "changed");
+  ok(kept.length > 0 && kept.filter((q) => q.confidence === "high").length > kept.length / 2, "surer answers from the re-marking are kept");
   // Older evaluations get the D6 fields when read.
   const old = (await call("GET", `/attempts/${detail.attempts[3].id}`, { token: teacher })).data;
   ok(old.evaluation.questions.every((q) => Array.isArray(q.criteria) && typeof q.total === "number" && Array.isArray(q.annotations)), "older marked sheets also come back in the D6 shape");

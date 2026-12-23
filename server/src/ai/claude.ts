@@ -40,6 +40,10 @@ export const aiModeOf = (orgId: string): AiMode => {
   const m = one<{ ai_mode: string | null }>("SELECT ai_mode FROM orgs WHERE id = ?", orgId)?.ai_mode;
   return AI_MODE_IDS.find((x) => x === m) ?? "mixed";
 };
+/** Budget mode with "Let Sonnet decide doubtful answers" on: only those answers go to Sonnet, and its mark is final. */
+export const settlesDoubts = (orgId: string) => aiModeOf(orgId) === "budget" && one<{ v: number | null }>("SELECT settle_doubts v FROM orgs WHERE id = ?", orgId)?.v === 1;
+/** A page to send, or just the part of it between top and bottom (fractions of its height). */
+export interface PagePart { n: number; file: string; top?: number; bottom?: number }
 const costUsd = (model: string, u: any) => {
   const p = PRICES[model] ?? PRICES[MODELS.sonnet] ?? PRICES["claude-sonnet-5-6"];
   return ((u?.input_tokens ?? 0) * p.in + (u?.output_tokens ?? 0) * p.out + (u?.cache_read_input_tokens ?? 0) * p.cacheRead + (u?.cache_creation_input_tokens ?? 0) * p.cacheWrite) / 1e6;
@@ -63,9 +67,9 @@ function addSpend(usd: number) {
 // Second check: pages are sent at 1568 px (sharp enough for handwriting; at most 56 × 56 image tokens each).
 const RECHECK_EDGE = 1568, PAGE_TOKENS = 3136, PDF_TOKENS = 30_000;
 /** The most output tokens a second check may use within `budgetUsd`, after paying for its input. */
-export function recheckTokens(budgetUsd: number, pages: { file: string }[], keyChars: number) {
+export function recheckTokens(budgetUsd: number, pages: Omit<PagePart, "n">[], keyChars: number) {
   const p = PRICES[MODELS.sonnet] ?? PRICES["claude-sonnet-5-6"];
-  const input = pages.reduce((t, x) => t + (/\.pdf$/i.test(x.file) ? PDF_TOKENS : PAGE_TOKENS), 0) + Math.ceil(keyChars / 2.5) + 2500; // + instructions and answer format
+  const input = pages.reduce((t, x) => t + (/\.pdf$/i.test(x.file) ? PDF_TOKENS : Math.ceil(PAGE_TOKENS * ((x.bottom ?? 1) - (x.top ?? 0))) + (x.top === undefined ? 0 : 60)), 0) + Math.ceil(keyChars / 2.5) + 2500; // + instructions and answer format
   return Math.floor((budgetUsd - (input * p.in) / 1e6) / (p.out / 1e6));
 }
 /** The model for a job, or null when the job is switched off in this mode (re-checks outside "mixed"). */
@@ -319,16 +323,21 @@ export async function generatePaper(orgId: string, spec: PaperSpec) {
 const MIME: Record<string, string> = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".pdf": "application/pdf" };
 
 /** Page images (storage keys) as content blocks. Older uploads may still be whole PDFs. */
-async function fileBlocks(keys: string[], maxEdge?: number): Promise<Anthropic.Beta.BetaContentBlockParam[]> {
+async function fileBlocks(keys: string[], maxEdge?: number, parts?: PagePart[]): Promise<Anthropic.Beta.BetaContentBlockParam[]> {
   let total = 0;
   const out: Anthropic.Beta.BetaContentBlockParam[] = [];
-  for (const key of keys) {
+  for (const [k, key] of keys.entries()) {
     const mime = MIME[path.extname(key).toLowerCase()];
     if (!mime) throw new AiError(`Unsupported file type: ${path.basename(key)}`, false, false, "FILE_PROBLEM");
     let buf: Buffer;
     try { buf = await storage.read(key); } catch (e) { throw new AiError(`An uploaded page is missing (page file ${path.basename(key)}). Please upload this sheet again.`, false, false, "PAGE_MISSING", e); }
     const isPdf = path.extname(key).toLowerCase() === ".pdf";
     if (maxEdge && !isPdf) buf = await sharp(buf).rotate().resize({ width: maxEdge, height: maxEdge, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer();
+    const part = parts?.[k];
+    if (part?.top !== undefined && !isPdf) {
+      const { width, height } = await sharp(buf).metadata(), y0 = Math.max(0, Math.floor(part.top * height)), y1 = Math.min(height, Math.ceil((part.bottom ?? 1) * height));
+      buf = await sharp(buf).extract({ left: 0, top: Math.min(y0, height - 1), width, height: Math.max(1, y1 - y0) }).jpeg({ quality: 88 }).toBuffer();
+    }
     const data = buf.toString("base64");
     total += data.length;
     if (total > MAX_REQUEST_BYTES) throw new AiError("This answer sheet is too large to send in one go. Upload fewer or smaller pages.", false, false, "SHEET_TOO_LARGE");
@@ -403,8 +412,8 @@ export async function evaluateSheet(orgId: string, paper: MarkingPaper, files: s
  * `paper` holds just those questions and `pages` just the pages they are on. The reply is short (marks and reasons only).
  * With read = "again", the low-cost model marks the whole sheet a second time, to find the answers worth checking.
  */
-export async function recheckAnswers(orgId: string, paper: MarkingPaper, pages: { n: number; file: string }[], totalPages: number, maxTokens: number, read: "stronger" | "again" = "stronger") {
-  const blocks = (await fileBlocks(pages.map((p) => p.file), RECHECK_EDGE)).flatMap((b, i) => [{ type: "text" as const, text: b.type === "image" ? `Page ${pages[i].n}:` : `Pages from file ${pages[i].n} (PDF):` }, b]);
+export async function recheckAnswers(orgId: string, paper: MarkingPaper, pages: PagePart[], totalPages: number, maxTokens: number, read: "stronger" | "again" = "stronger") {
+  const blocks = (await fileBlocks(pages.map((p) => p.file), RECHECK_EDGE, pages)).flatMap((b, i) => [{ type: "text" as const, text: b.type === "image" ? `Page ${pages[i].n}:` : `Pages from file ${pages[i].n} (PDF):` }, b]);
   return structured<SheetRecheckResult>(orgId, {
     task: read === "again" ? "marking" : "recheck",
     effort: read === "again" ? "high" : "medium",
@@ -417,7 +426,9 @@ export async function recheckAnswers(orgId: string, paper: MarkingPaper, pages: 
         type: "text",
         text: `These pages are from one student's answer sheet for "${paper.title}" (${paper.subject ?? ""}).\n\nAnswer key with rubrics (JSON):\n${JSON.stringify(answerKey(paper))}\n\n` +
           teacherRules(paper) +
-          (pages.length < totalPages ? `Only ${pages.length} of the sheet's ${totalPages} pages are shown: the ones where these answers were found. ` +
+          (pages.some((p) => p.top !== undefined) ? "The images are cut from the sheet around these answers, so parts of other answers may show: ignore them. " +
+            "If an answer isn't in the images at all, set attempted=false, 0 marks and confidence low.\n\n"
+          : pages.length < totalPages ? `Only ${pages.length} of the sheet's ${totalPages} pages are shown: the ones where these answers were found. ` +
             `If part of an answer seems to be on a page you can't see, grade what you can see and set confidence to low.\n\n` : "") +
           (read === "again" ? "Evaluate every question in the answer key, in order."
             : "The answer key lists only some of the paper's questions. Evaluate each of them, in order, and ignore other answers on the pages."),
