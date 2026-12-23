@@ -133,11 +133,18 @@ function assistFrom(text) {
     rubric: [{ step: "Writes the equation", marks: q.marks / 2 }, { step: "Solves for x", marks: q.marks / 2 + 1 }] };
 }
 
+// A picture costs one token per 28 x 28 pixel square. Whole pages are billed as ~3,700; strips cut from a page (wider than tall) by their size.
+function imageTokens(b) {
+  const d = b.source?.data && b.source.media_type === "image/jpeg" ? Buffer.from(b.source.data, "base64") : null;
+  for (let i = 2; d && i + 9 < d.length && d[i] === 0xff; i += 2 + d.readUInt16BE(i + 2))
+    if (d[i + 1] >= 0xc0 && d[i + 1] <= 0xc2) { const h = d.readUInt16BE(i + 5), w = d.readUInt16BE(i + 7); return w > h ? Math.ceil(w / 28) * Math.ceil(h / 28) : 3700; }
+  return 3700;
+}
 // Bills like the real thing: ~3,700 tokens a page photo, text by length, and "thinking" per question on top of the answer
 // (mode.thinking tokens each). An answer that would pass max_tokens is cut off there, and still billed.
 function streamText(res, model, text, body) {
   const parts = body?.messages?.[0]?.content ?? [];
-  const input = 300 + parts.reduce((t, b) => t + (b.type === "text" ? Math.ceil(b.text.length / 3) : 3700), 0);
+  const input = 300 + parts.reduce((t, b) => t + (b.type === "text" ? Math.ceil(b.text.length / 3) : imageTokens(b)), 0);
   const questions = (text.match(/"question_id"/g) ?? []).length;
   let output = Math.ceil(text.length / 3) + questions * (mode.thinking ?? 250), stop = "end_turn";
   // Test control: the next mode.tooLong markings of a sheet "think" until they are cut off.
