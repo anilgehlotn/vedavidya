@@ -182,6 +182,7 @@ table.t tr.click:hover td { background: #f4fbf8; }
 @media print {
   .sidebar, .mobile-bar, .side, .mobile-top, .no-print { display: none !important; }
   .shell, .shell-main { padding: 0 !important; margin: 0 !important; background: #fff !important; }
+  .shell-main { padding: 0 3px !important; }
   * { animation: none !important; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
   .app { display: block; } .main { padding: 0; } body { background: #fff; }
   .card { box-shadow: none; }
