@@ -2,6 +2,7 @@
 // solutions already saved, so it never calls an AI and nothing about the student leaves this server.
 import { Router } from "express";
 import { z } from "zod";
+import crypto from "node:crypto";
 import { all, json, one, run } from "../db.js";
 import { requireRole } from "../auth.js";
 import { mistakeOf } from "./practice.js";
@@ -15,7 +16,7 @@ const STRONG = 75, WEAK = 50, MIN_QUESTIONS = 2;
 
 type Level = "weak" | "improving" | "strong" | "unknown";
 interface Row { test_id: string; title: string; subject: string; evaluation: string; sections: string; published: number; paper_id: string; date: string }
-interface Item { test_id: string; test_title: string; q: Question; key: string; topic: string; subject: string; got: number; max: number; mistake: string; note: string; published: boolean; paper_id: string }
+interface Item { /** The question's text, for telling the same question apart from others. */ same: string; test_id: string; test_title: string; q: Question; key: string; topic: string; subject: string; got: number; max: number; mistake: string; note: string; published: boolean; paper_id: string }
 interface Practised { test_id: string; question_id: string; correct: number; auto: number; tries: number; last_at: string }
 
 /** "Circles", "circle " and "CIRCLES" are one topic; so are "Work & Energy" and "Work and energy". */
@@ -38,7 +39,7 @@ function itemsOf(studentId: string, publishedOnly: boolean): Item[] {
       const q = qs.get(qe.question_id);
       if (!q || !(qe.max_marks > 0)) return [];
       const topic = q.topic?.trim() || "Other";
-      return [{ test_id: r.test_id, test_title: r.title, q, topic, subject: r.subject, key: topicKey(r.subject, topic), got: Math.max(0, qe.marks_awarded), max: qe.max_marks,
+      return [{ same: sameText(q.text), test_id: r.test_id, test_title: r.title, q, topic, subject: r.subject, key: topicKey(r.subject, topic), got: Math.max(0, qe.marks_awarded), max: qe.max_marks,
         mistake: mistakeOf(qe), note: String((qe as { mistake_note?: string }).mistake_note ?? "").slice(0, 200), published: r.published === 1, paper_id: r.paper_id }];
     });
   });
@@ -49,15 +50,29 @@ const howOf = (q: Question): "mcq" | "numeric" | "written" | null =>
   q.type === "mcq" && q.options.length >= 2 && q.correct_option !== null && q.correct_option >= 0 && q.correct_option < q.options.length ? "mcq"
     : q.type === "numeric" && q.numeric_answer !== null ? "numeric" : q.solution?.trim() || q.rubric?.length ? "written" : null;
 
+/** The question texts of a paper. Remembered by the paper's content (so an edited paper is read again): a school can have
+ *  hundreds of papers, and a whole class opens this page at once when results come out. */
+const paperTexts = new Map<string, string[]>();
+function textsOf(sections: string) {
+  const k = crypto.createHash("sha1").update(sections).digest("base64");
+  let t = paperTexts.get(k);
+  if (!t) {
+    t = json<Section[]>(sections, []).flatMap((s) => s.questions).map((q) => sameText(q.text));
+    if (paperTexts.size >= 1000) paperTexts.clear();
+    paperTexts.set(k, t);
+  }
+  return t;
+}
+
 /** What may be practised: published tests only, each question once (its latest result), and nothing that is also in a test
  *  whose results aren't out yet, because its answer would give that test away. */
 function practisable(items: Item[], orgId: string): Item[] {
   const open = items.filter((i) => i.published && howOf(i.q));
   if (!open.length) return [];
   const papers = all<{ id: string; sections: string }>(`SELECT DISTINCT p.id, p.sections FROM question_papers p JOIN tests t ON t.paper_id = p.id WHERE t.org_id = ? AND t.results_published = 0`, orgId);
-  const secretPapers = new Set(papers.map((p) => p.id)), secret = new Set(papers.flatMap((p) => json<Section[]>(p.sections, []).flatMap((s) => s.questions).map((q) => sameText(q.text))));
+  const secretPapers = new Set(papers.map((p) => p.id)), secret = new Set(papers.flatMap((p) => textsOf(p.sections)));
   const latest = new Map<string, Item>();
-  for (const i of open) if (!secretPapers.has(i.paper_id) && !secret.has(sameText(i.q.text))) latest.set(`${i.key}|${sameText(i.q.text)}`, i);
+  for (const i of open) if (!secretPapers.has(i.paper_id) && !secret.has(i.same)) latest.set(`${i.key}|${i.same}`, i);
   return [...latest.values()];
 }
 const id = (testId: string, questionId: string) => `${testId}:${questionId}`;
@@ -74,17 +89,17 @@ export function studentProfile(studentId: string, orgId: string, forStudent: boo
   for (const i of items) byTopic.set(i.key, [...(byTopic.get(i.key) ?? []), i]);
   const topics = [...byTopic.entries()].map(([key, list]) => {
     const got = list.reduce((t, i) => t + i.got, 0), max = list.reduce((t, i) => t + i.max, 0), pct = Math.round((got / max) * 100), last = list.at(-1)!;
-    const questions = new Set(list.map((i) => sameText(i.q.text))).size;
+    const questions = new Set(list.map((i) => i.same)).size;
     const lost = list.filter((i) => i.got < i.max).sort((a, b) => (b.max - b.got) - (a.max - a.got));
     const mine = pool.filter((i) => i.key === key), tried = mine.flatMap((i) => done.get(id(i.test_id, i.q.id)) ?? []);
     // A question can come up in several tests; it is practised once, so its result is found by its text and it is listed once.
-    const result = new Map(mine.map((i) => [sameText(i.q.text), done.get(id(i.test_id, i.q.id))]));
-    const lostOnce = lost.filter((i, n) => lost.findIndex((x) => sameText(x.q.text) === sameText(i.q.text)) === n);
+    const result = new Map(mine.map((i) => [i.same, done.get(id(i.test_id, i.q.id))]));
+    const seen = new Set<string>(), lostOnce = lost.filter((i) => !seen.has(i.same) && seen.add(i.same));
     const byMistake = new Map<string, number>();
     for (const i of lost) if (i.mistake !== "unclassified" && i.mistake !== "none") byMistake.set(i.mistake, (byMistake.get(i.mistake) ?? 0) + i.max - i.got);
     const mistake = [...byMistake.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
     return { key, topic: last.topic, subject: last.subject, got, max, pct, questions, level: levelOf(pct, questions), mistake, note: lost.find((i) => i.mistake === mistake && i.note)?.note ?? "",
-      lost: lostOnce.slice(0, 10).map((i) => ({ id: id(i.test_id, i.q.id), test_title: i.test_title, text: i.q.text, got: i.got, max: i.max, practised: result.get(sameText(i.q.text)) ? result.get(sameText(i.q.text))!.correct === 1 : null })), lost_count: lostOnce.length,
+      lost: lostOnce.slice(0, 10).map((i) => ({ id: id(i.test_id, i.q.id), test_title: i.test_title, text: i.q.text, got: i.got, max: i.max, practised: result.get(i.same) ? result.get(i.same)!.correct === 1 : null })), lost_count: lostOnce.length,
       practice: { available: mine.length, tried: tried.length, right: tried.filter((p) => p.correct).length, self_checked: tried.filter((p) => !p.auto).length } };
   }).sort((a, b) => ORDER[a.level] - ORDER[b.level] || a.pct - b.pct || b.max - a.max);
   return { topics, unpublished_tests: new Set(items.filter((i) => !i.published).map((i) => i.test_id)).size };
