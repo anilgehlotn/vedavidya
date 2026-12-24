@@ -42,7 +42,7 @@ export function Budget5Option({ info, isAdmin, claudeHint, onChange, onClaude }:
     <label className={`mode-opt ${info.chosen ? "on" : ""}`}>
       <input type="radio" name="ai-mode" checked={Boolean(info.chosen)} disabled={!isAdmin || !!busy} onChange={pick} />
       <span className="grow"><b>{info.name}</b>{info.testing && <span className="badge amber" style={{ marginLeft: 6 }}>Testing: only you see this</span>}
-        <span className="small muted" style={{ display: "block" }}>{info.text}. Two AIs mark every sheet separately. Slower: results can take up to 24 hours. Answers the examiners don't agree on go to a teacher.</span>
+        <span className="small muted" style={{ display: "block" }}>{info.text}. Two AIs mark every sheet separately. Slower: results can take up to 24 hours. When they don't agree, Sonnet decides while the ₹{info.cap} lasts. Diagrams and anything it can't settle go to a teacher.</span>
         {info.missing && <span className="small" style={{ display: "block", color: "var(--red)" }}>{info.missing}.</span>}</span>
       <span className="small" style={{ whiteSpace: "nowrap" }}>max ₹{info.cap} per sheet</span>
     </label>
@@ -135,7 +135,7 @@ export function Criteria() {
           Budget ₹5 checks every answer against small yes/no points worth ½ or 1 mark. The AI suggests them once per paper (a few rupees, not counted in a student's ₹5), then you check and approve them.</Empty></div>
       : <>
         {d.error && <div className="error-box" style={{ marginBottom: 14 }}>{d.error}</div>}
-        <p className="small muted" style={{ marginBottom: 12 }}>Read each point as a question: "Did the student show this?" Each is worth ½ or 1 mark. Diagram questions always go to a teacher.</p>
+        <p className="small muted" style={{ marginBottom: 12 }}>Read each point as a question: "Did the student show this?" Each is worth ½ or 1 mark. Questions ticked "Needs a diagram" always go to a teacher: untick one if the AI should mark it.</p>
         <div className="stack">{list.map((q, i) => { const s = sum(q); return (
           <section key={q.id} className="card card-pad stack" aria-label={`Question ${i + 1}`}>
             <div className="row between wrap" style={{ alignItems: "flex-start" }}><div className="grow"><b>Question {i + 1}</b><div className="small"><MathText text={q.text} /></div></div>
@@ -183,7 +183,7 @@ function Panel({ testId, busy }: { testId: string; busy: boolean }) {
         {line(d.boxes.length > 0, d.boxes.length ? "Name, roll number and school are hidden from the AI" : "Show where the name, roll number and school are written", <button className="btn btn-ghost btn-sm" disabled={!first} onClick={() => setOpen("box")}>{d.boxes.length ? "Check or change" : first ? "Mark the name box" : "Upload a sheet first"}</button>)}
         {line(noPermission === 0 && withPages.length > 0, noPermission ? `${noPermission} student${noPermission > 1 ? "s" : ""} without a parent's permission (won't be marked)` : "Parents' permission recorded", <button className="btn btn-ghost btn-sm" onClick={() => setOpen("permission")}>Permission</button>)}
         <label className="small row" style={{ gap: 6, padding: "6px 0" }}><input type="checkbox" checked={d.instant} onChange={async (e) => { try { await api(`/tests/${testId}/budget5`, { method: "PUT", body: { instant: e.target.checked } }); t.reload(true); } catch (x) { toast.error((x as Error).message); } }} />
-          <span><b>Instant</b> <span className="muted">Results in minutes instead of up to 24 hours. The AI thinks less and more answers may come to you. Still never above ₹{d.cap}.</span></span></label></>}
+          <span><b>Instant</b> <span className="muted">Results in minutes instead of up to 24 hours. The AI thinks less, so more answers may come to you. Still never above ₹{d.cap}.</span></span></label></>}
       {used.length > 0 && <>
         <div className="row wrap" style={{ gap: 24, margin: "12px 0" }}><div><div className="small muted">AI cost of this test</div><b style={{ fontSize: 20 }}>{rs(d.cost.marking_inr + d.cost.paper_inr)}</b>{d.cost.paper_inr > 0 && <div className="small muted">marking {rs(d.cost.marking_inr)} + criteria {rs(d.cost.paper_inr)}</div>}</div>
           <div><div className="small muted">Average per student</div><b style={{ fontSize: 20 }}>{rs(used.reduce((x, s) => x + s.cost_inr!, 0) / used.length)}</b></div>

@@ -53,8 +53,9 @@ export function toOriginal(p: Pick<Page, "angle" | "w0" | "h0">, x: number, y: n
   const dx = (x - 0.5) * W, dy = (y - 0.5) * H, clamp = (v: number) => Math.min(1, Math.max(0, v));
   return { x: clamp((dx * c - dy * s) / p.w0 + 0.5), y: clamp((dx * s + dy * c) / p.h0 + 0.5) };
 }
-/** The full-width strip of a page holding an answer, with some space around it. */
-export async function crop(p: Page, top: number, bottom: number): Promise<Buffer> {
+/** The full-width strip of a page holding an answer, with some space around it, and the most tokens it can cost at Claude. */
+export async function crop(p: Page, top: number, bottom: number): Promise<{ jpeg: Buffer; tokens: number }> {
   const y0 = Math.max(0, Math.floor((Math.min(top, bottom) - 0.05) * p.height)), y1 = Math.min(p.height, Math.ceil((Math.max(top, bottom) + 0.05) * p.height));
-  return sharp(p.jpeg).extract({ left: 0, top: y0, width: p.width, height: Math.max(1, y1 - y0) }).jpeg({ quality: 85 }).toBuffer();
+  const height = Math.max(1, y1 - y0);
+  return { jpeg: await sharp(p.jpeg).extract({ left: 0, top: y0, width: p.width, height }).jpeg({ quality: 85 }).toBuffer(), tokens: Math.ceil(p.width / 28) * Math.ceil(height / 28) };
 }

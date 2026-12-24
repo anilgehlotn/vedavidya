@@ -1,5 +1,5 @@
 // Marks one sheet with Budget ₹5: Haiku and GLM examine it separately → code adds the marks and finds disputes →
-// Sonnet looks at disputed answers while the ₹5 lasts → the rest go to the teacher.
+// Sonnet decides disputed answers while the ₹5 lasts → the rest go to the teacher.
 // Runs as short background jobs. Every step saves what it did before the next begins, so a restart carries on from
 // there, and a call that has been made is never made again (b5_calls has one row per call).
 import crypto from "node:crypto";
@@ -13,7 +13,7 @@ import { log } from "../lib/log.js";
 import { queuePracticeForTest } from "../routes/practice.js";
 import { storage } from "../lib/storage.js";
 import "./tables.js";
-import { CAP_INR, IMAGE_TOKENS, INSTANT_LIMITS, LIMITS, MODE_ID, MODELS, SETUP, type Role, type Speed } from "./config.js";
+import { CAP_INR, IMAGE_TOKENS, INSTANT_LIMITS, JUDGE_EXTRA_OUTPUT, LIMITS, MODE_ID, MODELS, SETUP, type Role, type Speed } from "./config.js";
 import { crop, preparePage, toOriginal, type MaskBox, type Page } from "./images.js";
 import { availability, keyFor, missingKey } from "./keys.js";
 import { callsOf, committedInr, forget, lose, markSent, release, reserve, settle } from "./money.js";
@@ -95,7 +95,7 @@ const load = (id: string) => one<RunRow>("SELECT * FROM b5_runs WHERE id = ?", i
 const note = (id: string, text: string) => { const n = json<string[]>(load(id)!.notes, []); if (!n.includes(text)) run("UPDATE b5_runs SET notes = ? WHERE id = ?", JSON.stringify([...n, text]), id); };
 const setState = (id: string, s: string) => run("UPDATE b5_runs SET state = ? WHERE id = ?", s, id);
 // More than the text can need in any script (a Hindi letter is 3 bytes and at most about 1.5 tokens), plus the images and answer format.
-const maxInput = (a: Ask, provider: string) => a.images.length * (IMAGE_TOKENS[provider] + 10) + Math.ceil(Buffer.byteLength(RULES + SHAPE + a.text) / 2) + 1500;
+const maxInput = (a: Ask, provider: string) => a.images.reduce((t, i) => t + (i.tokens ?? IMAGE_TOKENS[provider]) + 25, 0) + Math.ceil(Buffer.byteLength(RULES + (provider === "zai" ? SHAPE : "") + a.text) / 2) + 1500;
 
 class Sheet {
   private made: Promise<Page[]> | null = null;
@@ -176,59 +176,69 @@ async function examine(s: Sheet, role: "grader" | "checker"): Promise<"done" | "
 const readsOf = (raw: string | null) => { const v = json<Reads | null>(raw, null); return new Map(v && "reads" in v ? v.reads.map((x) => [x.question_id, x]) : []); };
 
 /** Cuts out one answer from wherever the two examiners found it. */
-async function strips(s: Sheet, reads: (Read | undefined)[]): Promise<Buffer[]> {
+async function strips(s: Sheet, reads: (Read | undefined)[]): Promise<{ jpeg: Buffer; tokens: number }[]> {
   const at = new Map<number, { top: number; bottom: number }>();
   for (const x of reads) if (x && x.page > 0) for (let p = x.page; p <= Math.max(x.page, x.end_page); p++) {
     const top = p === x.page ? x.top : 0, bottom = p >= x.end_page ? x.bottom : 1, was = at.get(p);
     at.set(p, { top: Math.min(top, was?.top ?? 1), bottom: Math.max(bottom, was?.bottom ?? 0) });
   }
   if (!at.size || at.size > 3) return []; // not found, or not one answer
-  const pages = await s.pages(), out: Buffer[] = [];
+  const pages = await s.pages(), out: { jpeg: Buffer; tokens: number }[] = [];
   for (const [n, b] of [...at].sort((a, b) => a[0] - b[0])) out.push(await crop(pages[n - 1], b.top, b.bottom));
   return out;
 }
-/** The third look at disputed answers, biggest questions first, for as long as the ₹5 lasts. */
+/** The third look at disputed answers, biggest questions first, for as long as the ₹5 lasts. At half price (batch) every
+ *  answer gets its own request. At full price they share one, so that more of them fit; a second try is always separate. */
 async function judge(s: Sheet): Promise<"done" | "waiting"> {
   const model = SETUP.judge; if (!model) return "done";
   const lim = limitsFor(model, "judge", s.r.speed), speed = speedOf(model, s.r.speed);
+  // A call's key names its questions and which try it is, e.g. judge:4:1, or judge:3+4:1 for two answers in one request.
+  const judgeCalls = () => callsOf(s.r.id).filter((c) => c.call_key.startsWith("judge:")), qsOf = (c: Record<string, any>) => String(c.call_key).split(":")[1].split("+").map((i) => s.qs[Number(i)]);
   const save = (id: string, v: Judged[string]) => { const j = json<Judged>(load(s.r.id)!.judge, {}); j[id] = v; run("UPDATE b5_runs SET judge = ? WHERE id = ?", JSON.stringify(j), s.r.id); };
-  const take = (callId: number, q: RunQuestion, a: Answer, count: number) => {
-    const p = a.ok ? parseReads(a.text, [q], count) : { ok: false as const, error: a.error };
-    together(() => { if (a.usage) settle(callId, a.usage, p.ok ? null : p.error); else lose(callId, p.ok ? null : p.error); if (p.ok) save(q.id, { read: p.reads.get(q.id)! }); });
+  const take = (callId: number, qs: RunQuestion[], a: Answer, count: number) => {
+    const p = a.ok ? parseReads(a.text, qs, count) : { ok: false as const, error: a.error };
+    together(() => { if (a.usage) settle(callId, a.usage, p.ok ? null : p.error); else lose(callId, p.ok ? null : p.error); if (p.ok) for (const q of qs) save(q.id, { read: p.reads.get(q.id)! }); });
   };
   const r0 = load(s.r.id)!, A = readsOf(r0.grader), B = readsOf(r0.checker);
   const disputed = s.qs.filter((q) => !q.diagram && disputes(q, A.get(q.id) ?? null, B.get(q.id) ?? null).length).sort((a, b) => b.marks - a.marks);
+  const cuts = new Map<string, Awaited<ReturnType<typeof strips>>>();
+  const askFor = (qs: RunQuestion[]): Ask => { let n = 0;
+    return { model, effort: lim.effort, maxOutput: lim.maxOutput + JUDGE_EXTRA_OUTPUT * (qs.length - 1), text: cropPrompt(qs, s.notes),
+      images: qs.flatMap((q) => cuts.get(q.id)!.map((c) => ({ ...c, label: `Page ${++n}${qs.length > 1 ? ` (answer to question ${q.id})` : ""}` }))) }; };
   for (;;) {
     checkStopped();
-    const calls = callsOf(s.r.id).filter((c) => c.call_key.startsWith("judge:")), qOf = (c: any) => s.qs[Number(c.call_key.split(":")[1])];
-    const open = calls.filter((c) => c.state === "reserved" || c.state === "sent");
+    const open = judgeCalls().filter((c) => c.state === "reserved" || c.state === "sent");
     for (const c of open.filter((c) => !c.batch_id)) lose(c.id, "The server stopped during this request");
     for (const batch of new Set(open.map((c) => c.batch_id).filter(Boolean) as string[])) {
       stage(`waiting for ${MODELS[model].label}`);
       const got = await claudeBatchResults(needKey(model, s.r.org_id), batch);
       if (!got) return "waiting";
-      for (const c of open.filter((c) => c.batch_id === batch)) take(c.id, qOf(c), got.get(`c${c.id}`) ?? { ok: false, error: "The answer is missing from the batch", usage: null }, 3);
+      for (const c of open.filter((c) => c.batch_id === batch)) take(c.id, qsOf(c), got.get(`c${c.id}`) ?? { ok: false, error: "The answer is missing from the batch", usage: null }, 3);
     }
-    const done = json<Judged>(load(s.r.id)!.judge, {}), todo = disputed.filter((q) => !done[q.id]);
+    const done = json<Judged>(load(s.r.id)!.judge, {}), before = judgeCalls(), tries = (q: RunQuestion) => before.filter((c) => qsOf(c).includes(q)).length, todo: RunQuestion[] = [];
+    for (const q of disputed.filter((q) => !done[q.id])) {
+      if (tries(q) >= 2) { save(q.id, { skipped: "the third check failed twice" }); continue; }
+      if (!cuts.has(q.id)) cuts.set(q.id, await strips(s, [A.get(q.id), B.get(q.id)]));
+      if (cuts.get(q.id)!.length) todo.push(q); else save(q.id, { skipped: "the answer couldn't be found on the pages" });
+    }
     if (!todo.length) return "done";
-    const key = needKey(model, s.r.org_id), send: { id: number; q: RunQuestion; ask: Ask }[] = [];
-    for (const q of todo) {
-      const tries = callsOf(s.r.id).filter((c) => c.call_key.startsWith(`judge:${s.qs.indexOf(q)}:`)).length;
-      if (tries >= 2) { save(q.id, { skipped: "the third check failed twice" }); continue; }
-      const cut = await strips(s, [A.get(q.id), B.get(q.id)]);
-      if (!cut.length) { save(q.id, { skipped: "the answer couldn't be found on the pages" }); continue; }
-      const ask: Ask = { model, effort: lim.effort, maxOutput: lim.maxOutput, images: cut.map((jpeg, i) => ({ label: `Page ${i + 1}`, jpeg })), text: cropPrompt(q, s.notes) };
-      const hold = reserve({ orgId: s.r.org_id, attemptId: s.r.attempt_id, runId: s.r.id, key: `judge:${s.qs.indexOf(q)}:${tries + 1}`, model, speed, maxInput: maxInput(ask, "claude"), maxOutput: lim.maxOutput });
-      if (hold.ok) { send.push({ id: hold.id, q, ask }); if (speed === "instant") break; }
-      // Calls being sent now are counted at their worst case. Once their real cost is known there may be room again.
-      else if (send.length) break;
-      else save(q.id, { skipped: `the ₹${CAP_INR} limit was reached` });
+    const key = needKey(model, s.r.org_id), send: { id: number; qs: RunQuestion[]; ask: Ask }[] = [];
+    const hold = (qs: RunQuestion[]) => { const ask = askFor(qs), h = reserve({ orgId: s.r.org_id, attemptId: s.r.attempt_id, runId: s.r.id, key: `judge:${qs.map((q) => s.qs.indexOf(q)).join("+")}:${tries(qs[0]) + 1}`, model, speed, maxInput: maxInput(ask, "claude"), maxOutput: ask.maxOutput });
+      if (h.ok) send.push({ id: h.id, qs, ask }); return h.ok; };
+    if (speed === "instant") {
+      const fresh = todo.filter((q) => !tries(q)); let group = fresh.length ? fresh : todo.slice(0, 1);
+      while (group.length && !hold(group)) { if (group.length === 1) save(group[0].id, { skipped: `the ₹${CAP_INR} limit was reached` }); group = group.slice(0, -1); } // the smallest questions wait: there may be room once the real cost is known
+      if (!send.length) continue;
+    } else for (const q of todo) {
+      if (hold([q])) continue;
+      if (send.length) break; // calls being sent now are counted at their worst case, so there may be room again later
+      save(q.id, { skipped: `the ₹${CAP_INR} limit was reached` });
     }
     if (!send.length) return "done";
-    setState(s.r.id, "checking"); stage(`third check of ${send.length} answer${send.length > 1 ? "s" : ""}`);
+    const count = send.reduce((t, x) => t + x.qs.length, 0); setState(s.r.id, "checking"); stage(`third check of ${count} answer${count > 1 ? "s" : ""}`);
     try {
       if (speed === "batch") { const id = await claudeBatch(key, send.map((x) => ({ id: `c${x.id}`, ask: x.ask }))); together(() => send.forEach((x) => markSent(x.id, id))); return "waiting"; }
-      for (const x of send) take(x.id, x.q, await claudeInstant(key, x.ask), x.ask.images.length);
+      for (const x of send) take(x.id, x.qs, await claudeInstant(key, x.ask), x.ask.images.length);
     } catch (e) { sendFailed(send.map((x) => x.id), e); }
   }
 }
@@ -243,7 +253,7 @@ function finish(s: Sheet) {
   const geo = json<Pick<Page, "angle" | "w0" | "h0">[]>(r.geometry, []), detail: unknown[] = [];
   const questions = s.qs.map((q) => {
     const a = A.get(q.id) ?? null, b = B.get(q.id) ?? null, j = J[q.id], c = j && "read" in j ? j.read : null, why = disputes(q, a, b), out = decide(q, a, b, c);
-    const used = [a, b, c].find((x) => x && marksFor(q, x) === out.marks) ?? a ?? b!, placed = a?.page ? a : b?.page ? b : used, blank = used.status === "unanswered";
+    const used = (out.by === "judge" ? c : null) ?? [a, b, c].find((x) => x && marksFor(q, x) === out.marks) ?? a ?? b!, placed = a?.page ? a : b?.page ? b : used, blank = used.status === "unanswered";
     const spot = (y: number, n: number) => (geo[n - 1] ? toOriginal(geo[n - 1], 0.9, y) : { x: 0.9, y });
     const end = placed.page ? spot(placed.bottom, placed.end_page) : { x: 0, y: 0 }, start = placed.page && placed.page === placed.end_page ? spot(placed.top, placed.page).y : 0;
     const extra = out.review && j && "skipped" in j ? ` (no third check: ${j.skipped})` : "";
@@ -254,7 +264,7 @@ function finish(s: Sheet) {
     const right = q.type === "mcq" && q.correct_option !== null ? out.marks >= q.marks : null;
     return { question_id: q.id, attempted: !blank, transcription: used.quote,
       steps: q.criteria.map((k) => ({ step: k.text, max_marks: k.marks, awarded: !blank && (right ?? used.criteria_met.includes(k.id)) ? k.marks : 0, comment: "" })),
-      marks_awarded: out.marks, max_marks: q.marks, feedback: used.feedback, confidence: out.review ? "low" as const : out.by === "two_agree" ? "medium" as const : "high" as const,
+      marks_awarded: out.marks, max_marks: q.marks, feedback: used.feedback, confidence: out.review ? "low" as const : out.by === "grader" ? "high" as const : "medium" as const,
       mistake_type: out.marks >= q.marks ? "none" as const : blank ? "not_attempted" as const : used.mistake === "none" || used.mistake === "not_attempted" ? "incomplete" as const : used.mistake,
       mistake_note: out.marks >= q.marks || blank ? "" : used.reason, location: { page: blank ? 0 : placed.end_page, top: start, bottom: end.y, mark_x: end.x, mark_y: end.y }, annotations: [],
       ai_marks: out.marks, needs_review: Boolean(out.review), check_note: !out.review ? "" : q.diagram ? "Diagram question: please mark this one yourself." : `Please check: ${WHY[why[0]] ?? "the examiners disagreed"}.` };

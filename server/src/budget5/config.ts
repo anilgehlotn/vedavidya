@@ -39,8 +39,11 @@ export const LIMITS: Record<string, Partial<Record<Role, Limits>>> = {
   "claude-sonnet-5-6": { judge: { effort: "low", maxOutput: 1_800 } },
   "glm-5.3-flash": { checker: { effort: "low", maxOutput: 24_000 } },
 };
+/** Instant: all disputed answers of a sheet share one third check, because separate full-price ones don't fit in ₹5.
+ *  Each answer after the first may add this much to the reply. */
+export const JUDGE_EXTRA_OUTPUT = 400;
 export const CAP_INR = 5, DEFAULT_USD_INR = 92.8;
 /** "Instant" costs twice as much on Claude, so it thinks less and may write less. */
 export const INSTANT_LIMITS: Limits = { effort: "low", maxOutput: 20_000 };
-/** Pages are sent at this size. A Claude image is at most 56 × 56 tokens; GLM's docs give no number, so it is assumed higher. */
+/** Pages are sent at this size. A Claude image costs one token per 28 × 28 pixels, so at most 56 × 56; GLM's docs give no number, so it is assumed higher. */
 export const PAGE_EDGE = 1568, IMAGE_TOKENS: Record<string, number> = { claude: 3136, zai: 4500 };

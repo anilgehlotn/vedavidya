@@ -12,7 +12,7 @@ import type { Usage } from "./money.js";
 import { Reply, RULES, SHAPE, sheetPrompt, type RunQuestion } from "./prompts.js";
 import { parseReads } from "./rules.js";
 
-export interface Ask { model: string; effort: "low" | "medium" | "high"; maxOutput: number; images: { label: string; jpeg: Buffer }[]; text: string }
+export interface Ask { model: string; effort: "low" | "medium" | "high"; maxOutput: number; images: { label: string; jpeg: Buffer; /** The most it can cost, when that is known. */ tokens?: number }[]; text: string }
 export type Answer = { ok: true; text: string; /** null: the provider didn't say what it used, so the worst case is counted. */ usage: Usage | null } | { ok: false; error: string; usage: Usage | null };
 export class ProviderError extends AppError {
   constructor(code: string, message: string, public billed: "unbilled" | "unknown", opts: { busy?: boolean; stop?: boolean; cause?: unknown } = {}) {
@@ -39,9 +39,11 @@ function claudeError(e: unknown) {
 
 // No automatic repeats when sending: a repeated send could be paid for twice.
 const claude = (key: string, maxRetries: number) => new Anthropic({ apiKey: key, maxRetries, timeout: 10 * 60_000 });
+// The format without the SDK's own reading of the reply: that reports a cut-off answer as a broken connection, and its real cost is lost.
+const format = (z: z.ZodType) => { const { type, schema } = zodOutputFormat(z); return { type, schema }; };
 const claudeParams = (a: Ask) => ({
   model: a.model, max_tokens: a.maxOutput, system: RULES,
-  output_config: { effort: a.effort, format: zodOutputFormat(Reply) as any },
+  output_config: { effort: a.effort, format: format(Reply) as any },
   messages: [{ role: "user" as const, content: [...a.images.flatMap((i) => [{ type: "text" as const, text: `${i.label}:` },
     { type: "image" as const, source: { type: "base64" as const, media_type: "image/jpeg" as const, data: i.jpeg.toString("base64") } }]), { type: "text" as const, text: a.text }] }],
 });
@@ -78,7 +80,7 @@ export async function claudeBatchResults(key: string, batchId: string): Promise<
 /** One structured answer from Claude at the normal price (used once per paper, not per student). */
 export async function claudeJson<T>(key: string, o: { model: string; maxOutput: number; system: string; text: string; format: z.ZodType<T> }): Promise<{ data: T | null; usage: Usage }> {
   let m: any;
-  try { m = await claude(key, 0).messages.stream({ model: o.model, max_tokens: o.maxOutput, system: o.system, output_config: { effort: "medium", format: zodOutputFormat(o.format) as any }, messages: [{ role: "user", content: o.text }] } as any, { signal: jobContext()?.signal }).finalMessage(); }
+  try { m = await claude(key, 0).messages.stream({ model: o.model, max_tokens: o.maxOutput, system: o.system, output_config: { effort: "medium", format: format(o.format) as any }, messages: [{ role: "user", content: o.text }] } as any, { signal: jobContext()?.signal }).finalMessage(); }
   catch (e) { throw claudeError(e); }
   const a = claudeAnswer(m); let raw: unknown = null;
   if (a.ok) try { raw = JSON.parse(a.text); } catch { /* handled below */ }

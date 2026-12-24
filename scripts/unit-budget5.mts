@@ -74,7 +74,11 @@ ok(R.disputes(q(), r([]), r([], { status: "unreadable" })).includes("unreadable"
 const dec = (a: any, b: any, c: any, o = {}) => R.decide(q(o), a, b, c);
 ok(dec(r(["a"]), r(["a"]), null).by === "grader", "no dispute: the main examiner's mark");
 ok(dec(r(["a"]), r(["a", "b"]), r(["a", "b"])).marks === 2 && dec(r(["a"]), r(["a", "b"]), r(["a", "b"])).by === "two_agree", "two of three agree: that mark");
-ok(dec(r(["a"]), r(["a", "b"]), r([])).by === "teacher" && dec(r(["a"]), r(["a", "b"]), null).by === "teacher", "three different marks, or no third check: the teacher");
+const third = dec(r(["a"]), r(["a", "b"]), r(["a", "c"])); ok(third.by === "judge" && third.marks === 1.5 && third.review === null, "three different marks: the third examiner decides");
+ok(dec(r(["a"]), r(["a", "b"]), r([])).marks === 0 && dec(r(["a"]), null, r(["a", "b"])).by === "judge" && dec(r(["a"]), null, r(["a", "b"])).marks === 2, "it decides downwards too, and when one examiner failed");
+ok(dec(r(["a"]), r(["a", "b"]), null).by === "teacher", "no third check: the teacher");
+ok(dec(r(["a"]), r(["a", "b"]), r([], { status: "unreadable" })).by === "teacher" && dec(r(["a"]), r(["a", "b"]), r([], { status: "unanswered", page: 0 })).by === "teacher", "a third examiner who can't read or find the answer never gives a silent zero");
+ok(R.decide(num, r(["a"], { final_answer: "20 m/s" }), r([], { final_answer: "20 m/s" }), r([], { final_answer: "320 m/s" })).by === "teacher" && R.decide(num, r(["a"], { final_answer: "20 m/s" }), r([], { status: "unreadable" }), r([], { final_answer: "20 m/s" })).marks === 0, "its mark must pass the checks in code too");
 ok(dec(r(["a"]), r(["a"]), null, { diagram: true }).by === "teacher", "diagrams always go to the teacher");
 const wrong = r(["a"], { final_answer: "20 m/s" }); ok(R.decide(num, wrong, wrong, wrong).by === "teacher", "three examiners agreeing on a mark the code shows is wrong: the teacher");
 ok(R.decide(q(), r([], { status: "unreadable" }), r([], { status: "unreadable" }), r([], { status: "unreadable" })).by === "teacher", "unreadable to all: the teacher, never a silent zero");

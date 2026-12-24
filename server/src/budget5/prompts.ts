@@ -35,10 +35,14 @@ export const SHAPE = 'Reply with one JSON object and nothing else: {"questions":
 export const sheetPrompt = (subject: string | null, qs: RunQuestion[], notes: string | null | undefined) =>
   `The images above are one student's answer sheet${subject ? ` for ${subject}` : ""}.\n\nQuestions and criteria (JSON):\n${key(qs)}\n\n` +
   (notes?.trim() ? `The teacher's own marking rules (follow them when judging the criteria):\n${notes.trim()}\n\n` : "") + "Judge every question above, in order, exactly once.";
-export const cropPrompt = (q: RunQuestion, notes: string | null | undefined) =>
-  `The images above are cut from one student's answer sheet and show the answer to one question. Parts of other answers may be visible: ignore them.\n\nQuestion and criteria (JSON):\n${key([q])}\n\n` +
+/** For the third check: one answer, or several from the same sheet with each picture labelled with its question. */
+export const cropPrompt = (qs: RunQuestion[], notes: string | null | undefined) =>
+  (qs.length === 1 ? "The images above are cut from one student's answer sheet and show the answer to one question. Parts of other answers may be visible: ignore them."
+    : "The images above are cut from one student's answer sheet. Each label says which question's answer the picture shows. Parts of other answers may be visible: ignore them.") +
+  `\n\nQuestion${qs.length > 1 ? "s" : ""} and criteria (JSON):\n${key(qs)}\n\n` +
   (notes?.trim() ? `The teacher's own marking rules (follow them when judging the criteria):\n${notes.trim()}\n\n` : "") +
-  "Judge this one question. Count the images as Page 1, Page 2 and so on. If the answer isn't visible, use status unreadable.";
+  (qs.length === 1 ? "Judge this one question. Count the images as Page 1, Page 2 and so on." : "Judge every question above, in order, exactly once, each only from its own pictures. Use the 'Page N' numbers in the labels.") +
+  " If the answer isn't visible, use status unreadable.";
 
 export const runQuestion = (q: Question, own: Pick<B5Question, "criteria" | "diagram" | "unit">): RunQuestion => ({ id: q.id, type: q.type, marks: q.marks, negative_marks: q.negative_marks,
   correct_option: q.correct_option, numeric_answer: q.numeric_answer, text: q.text, options: q.options, solution: q.solution, criteria: own.criteria, diagram: own.diagram, unit: own.unit });
