@@ -475,6 +475,7 @@ export function TestDetail() {
     <>
       <PageTitle title={d.title} sub={[d.subject, d.batch_names].filter(Boolean).join(" · ")}>
         {!DEMO && downloads.length > 0 && <MenuButton label="⤓ Downloads" items={downloads} disabled={!!markedBusy || pdfBusy} />}
+        {!DEMO && scored.length > 0 && <Link className="btn btn-ghost" to={`/app/teach-again?test=${d.id}`}>What to teach again</Link>}
         {d.results_published && !DEMO && <button className="btn btn-primary" onClick={() => setSendOpen(true)}>✉ Send reports</button>}
       </PageTitle>
       {pdfBusy && <div className="ok-box" style={{ marginBottom: 14 }}><span className="spinner" /> Making the PDF…</div>}

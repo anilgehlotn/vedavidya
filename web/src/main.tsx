@@ -28,6 +28,7 @@ import { PaperList } from "./pages/app/PaperList";
 import { AttemptReview, TestDetail, TestList } from "./pages/app/Tests";
 import { Analytics, StudentReport } from "./pages/app/Analytics";
 import { TopicPractice } from "./pages/app/Profile";
+import { TeachAgain } from "./pages/app/TeachAgain";
 import { CbtExam, MyTests } from "./pages/app/Student";
 import { PracticePlayer } from "./pages/app/Insights";
 import Platform from "./pages/app/Platform";
@@ -77,6 +78,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
             <Route path="tests/:id/review/:docId" element={<ReviewMapping />} />
             <Route path="attempts/:id" element={<AttemptReview />} />
             <Route path="analytics" element={<Analytics />} />
+            <Route path="teach-again" element={<TeachAgain />} />
             <Route path="my" element={<MyTests />} />
             <Route path="my/report" element={<StudentReport self />} />
             <Route path="my/report/practise" element={<TopicPractice />} />

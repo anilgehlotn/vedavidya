@@ -60,7 +60,7 @@ try {
   await side(p).getByRole("button", { name: "Assessments" }).click();
   const fly = p.locator(".flyout");
   ok(await visible(fly), "Assessments opens a flyout");
-  ok((await fly.getByRole("menuitem").allInnerTexts()).map((t) => t.trim()).join("|") === "Tests|Question Papers|Practice Questions", "flyout lists Tests, Question Papers, Practice Questions");
+  ok((await fly.getByRole("menuitem").allInnerTexts()).map((t) => t.trim()).join("|") === "Tests|Question Papers|Practice Questions|Teach Again", "flyout lists Tests, Question Papers, Practice Questions, Teach Again");
   ok(await p.evaluate(() => document.activeElement?.textContent?.trim() === "Tests"), "focus moves into the flyout");
   await p.keyboard.press("ArrowDown");
   ok(await p.evaluate(() => document.activeElement?.textContent?.trim() === "Question Papers"), "arrow keys move between flyout items");

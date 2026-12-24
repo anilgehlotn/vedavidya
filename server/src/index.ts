@@ -16,6 +16,7 @@ import { analyticsRoutes } from "./routes/analytics.js";
 import { settingsRoutes } from "./routes/settings.js";
 import { practiceRoutes, recoverPractice } from "./routes/practice.js";
 import { profileRoutes } from "./routes/profile.js";
+import { teachRoutes } from "./routes/teach.js";
 import { reportRoutes } from "./routes/reports.js";
 import { sendReportRoutes } from "./routes/sendreports.js";
 import { uploadRoutes, cleanStaleUploads } from "./routes/uploads.js";
@@ -110,7 +111,7 @@ if (process.env.ENABLE_TEST_ROUTES === "1") {
   app.get("/api/__test/fail-async", optionalAuth, (_req, _res, next) => { Promise.reject(new Error("Deliberate async test failure")).catch(next); });
 }
 app.use("/api", publicRoutes);
-app.use("/api", requireAuth, demoReadOnly, orgRoutes, paperRoutes, testRoutes, practiceRoutes, profileRoutes, reportRoutes, sendReportRoutes, analyticsRoutes, settingsRoutes, uploadRoutes, adminRoutes);
+app.use("/api", requireAuth, demoReadOnly, orgRoutes, paperRoutes, testRoutes, practiceRoutes, profileRoutes, teachRoutes, reportRoutes, sendReportRoutes, analyticsRoutes, settingsRoutes, uploadRoutes, adminRoutes);
 app.use("/api", requireAuth, demoReadOnly, budget5Routes);
 app.use("/api", (_req, res) => res.status(404).json({ error: "Not found" }));
 

@@ -161,6 +161,7 @@ const SECTIONS: Record<string, { group?: string; label: string; to: string }> = 
   attempts: { group: "Assessments", label: "Tests", to: "/app/tests" },
   papers: { group: "Assessments", label: "Question Papers", to: "/app/papers" },
   practice: { group: "Assessments", label: "Practice Questions", to: "/app/practice" },
+  "teach-again": { group: "Assessments", label: "Teach again", to: "/app/teach-again" },
   students: { group: "People", label: "Students", to: "/app/students" },
   teachers: { group: "People", label: "Staff", to: "/app/teachers" },
   batches: { group: "Institute", label: "Batches", to: "/app/batches" },

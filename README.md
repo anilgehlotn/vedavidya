@@ -28,6 +28,9 @@ Veda Vidya is an independent rebuild of the kind of product offered by acadine.a
   questions), with the main mistake and the questions that lost marks. Students practise those questions, and others on the
   topic from published tests they sat. Choices and numbers are checked by the app; written answers are compared with the
   solution. It uses no AI, and never shows a question that is also in a test whose results aren't out.
+- **Teach again (staff):** for a class and a test (or its last five tests together), the topics to teach the whole class again, the
+  ones for a small group and the ones that are fine, with marks lost, reasons, the costliest questions and who needs help.
+  Printable, and worked out from saved marks without AI.
 - **Institute management:** centres, batches, students (bulk add with generated logins), staff, a notice board, and
   roles for admins, teachers and students.
 

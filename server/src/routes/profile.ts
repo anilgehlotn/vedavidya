@@ -15,8 +15,8 @@ const SET_SIZE = 5;
 const STRONG = 75, WEAK = 50, MIN_QUESTIONS = 2;
 
 type Level = "weak" | "improving" | "strong" | "unknown";
-interface Row { test_id: string; title: string; subject: string; evaluation: string; sections: string; published: number; paper_id: string; date: string }
-interface Item { /** The question's text, for telling the same question apart from others. */ same: string; test_id: string; test_title: string; q: Question; key: string; topic: string; subject: string; got: number; max: number; mistake: string; note: string; published: boolean; paper_id: string }
+export interface Row { student_id: string; test_id: string; title: string; subject: string; evaluation: string; sections: string; published: number; paper_id: string; date: string }
+export interface Item { student_id: string; blank: boolean; /** The question's text, for telling the same question apart from others. */ same: string; test_id: string; test_title: string; q: Question; key: string; topic: string; subject: string; got: number; max: number; mistake: string; note: string; published: boolean; paper_id: string }
 interface Practised { test_id: string; question_id: string; correct: number; auto: number; tries: number; last_at: string }
 
 /** "Circles", "circle " and "CIRCLES" are one topic; so are "Work & Energy" and "Work and energy". */
@@ -24,22 +24,27 @@ export const topicKey = (subject: string, topic: string) => {
   const words = (s: string) => s.toLowerCase().replace(/&/g, " and ").replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim().split(" ").map((w) => (w.length > 3 && /[^s]s$/.test(w) ? w.slice(0, -1) : w)).join(" ");
   return `${words(subject)}|${words(topic) || "other"}`;
 };
-const sameText = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+export const sameText = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
 const figure = /\b(fig(ure)?|diagram|graph|map|picture|image)\b|चित्र|आकृति/i;
 
+export const ITEM_ROWS = `SELECT a.student_id, a.test_id, t.title, a.evaluation, p.sections, t.results_published AS published, t.paper_id, coalesce(t.scheduled_at, t.created_at) AS date,
+      coalesce(nullif(trim(t.subject), ''), nullif(trim(p.subject), ''), 'General') AS subject
+    FROM attempts a JOIN tests t ON t.id = a.test_id JOIN question_papers p ON p.id = t.paper_id`;
 /** Every question this student has been marked on, oldest test first. */
 function itemsOf(studentId: string, publishedOnly: boolean): Item[] {
-  const rows = all<Row>(`SELECT a.test_id, t.title, a.evaluation, p.sections, t.results_published AS published, t.paper_id, coalesce(t.scheduled_at, t.created_at) AS date,
-      coalesce(nullif(trim(t.subject), ''), nullif(trim(p.subject), ''), 'General') AS subject
-    FROM attempts a JOIN tests t ON t.id = a.test_id JOIN question_papers p ON p.id = t.paper_id
-    WHERE a.student_id = ? AND a.score IS NOT NULL AND a.evaluation IS NOT NULL ${publishedOnly ? "AND t.results_published = 1" : ""} ORDER BY date, a.id`, studentId);
+  return itemsFrom(all<Row>(`${ITEM_ROWS}
+    WHERE a.student_id = ? AND a.score IS NOT NULL AND a.evaluation IS NOT NULL ${publishedOnly ? "AND t.results_published = 1" : ""} ORDER BY date, a.id`, studentId));
+}
+export function itemsFrom(rows: Row[]): Item[] {
+  const papers = new Map<string, Map<string, Question>>(); // a class shares one paper: read it once
   return rows.flatMap((r) => {
-    const qs = new Map(json<Section[]>(r.sections, []).flatMap((s) => s.questions).map((q) => [q.id, q]));
+    const qs = papers.get(r.test_id) ?? new Map(json<Section[]>(r.sections, []).flatMap((s) => s.questions).map((q) => [q.id, q]));
+    papers.set(r.test_id, qs);
     return (json<SheetEvaluation | null>(r.evaluation, null)?.questions ?? []).flatMap((qe): Item[] => {
       const q = qs.get(qe.question_id);
       if (!q || !(qe.max_marks > 0)) return [];
       const topic = q.topic?.trim() || "Other";
-      return [{ same: sameText(q.text), test_id: r.test_id, test_title: r.title, q, topic, subject: r.subject, key: topicKey(r.subject, topic), got: Math.max(0, qe.marks_awarded), max: qe.max_marks,
+      return [{ student_id: r.student_id, blank: !qe.attempted, same: sameText(q.text), test_id: r.test_id, test_title: r.title, q, topic, subject: r.subject, key: topicKey(r.subject, topic), got: Math.max(0, qe.marks_awarded), max: qe.max_marks,
         mistake: mistakeOf(qe), note: String((qe as { mistake_note?: string }).mistake_note ?? "").slice(0, 200), published: r.published === 1, paper_id: r.paper_id }];
     });
   });
@@ -106,7 +111,7 @@ export function studentProfile(studentId: string, orgId: string, forStudent: boo
 }
 
 const mine = (studentId: string, orgId: string) => practisable(itemsOf(studentId, true), orgId);
-const solutionOf = (q: Question) => ({ solution: q.solution?.trim() ?? "", steps: (q.rubric ?? []).map((r) => ({ step: r.step, marks: r.marks })) });
+export const solutionOf = (q: Question) => ({ solution: q.solution?.trim() ?? "", steps: (q.rubric ?? []).map((r) => ({ step: r.step, marks: r.marks })) });
 
 /** The next questions to practise in a topic: first the ones still wrong, then new ones, then the ones practised longest ago. */
 profileRoutes.get("/my/topics/practice", student, (req, res) => {

@@ -7,6 +7,7 @@ import { ErrorBoundary } from "../../components/ErrorBoundary";
 import { Icon, type IconName } from "../../components/icons";
 import { useAuth } from "../../lib/auth";
 import { api } from "../../lib/api";
+import { DEMO } from "../../lib/api";
 import type { Org, User } from "../../lib/types";
 
 interface Leaf { to: string; label: string; icon: IconName; end?: boolean; also?: string[] }
@@ -34,6 +35,7 @@ function menuFor(user: User): Item[] {
       { to: "/app/tests", label: "Tests", icon: "tests", also: ["/app/attempts"] },
       { to: "/app/papers", label: "Question Papers", icon: "paper" },
       { to: "/app/practice", label: "Practice Questions", icon: "practice" },
+      ...(DEMO ? [] : [{ to: "/app/teach-again", label: "Teach Again", icon: "chart" as const }]),
     ] },
     { id: "people", label: "People", icon: "people", children: [
       { to: "/app/students", label: "Students", icon: "student" },

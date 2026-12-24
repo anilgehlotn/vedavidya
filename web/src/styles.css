@@ -180,7 +180,9 @@ table.t tr.click:hover td { background: #f4fbf8; }
 .wa-float { position: fixed; right: 22px; bottom: 22px; z-index: 30; width: 54px; height: 54px; border-radius: 50%; background: #1faa59; color: #fff; display: grid; place-items: center; box-shadow: 0 10px 24px -8px rgba(31, 170, 89, .7); text-decoration: none; font-size: 26px; }
 
 @media print {
-  .sidebar, .mobile-bar, .no-print { display: none !important; }
+  .sidebar, .mobile-bar, .side, .mobile-top, .no-print { display: none !important; }
+  .shell, .shell-main { padding: 0 !important; margin: 0 !important; background: #fff !important; }
+  * { animation: none !important; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
   .app { display: block; } .main { padding: 0; } body { background: #fff; }
   .card { box-shadow: none; }
 }
