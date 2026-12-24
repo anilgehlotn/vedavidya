@@ -17,7 +17,7 @@ const isGroup = (i: Item): i is Group => "children" in i;
 function menuFor(user: User): Item[] {
   if (user.role === "student") return [
     { to: "/app/my", label: "My tests", icon: "tests", end: true },
-    { to: "/app/my/report", label: "Report card", icon: "report" },
+    { to: "/app/my/report", label: "My profile", icon: "report" },
     { to: "/app/notices", label: "Notices", icon: "notices" },
     { to: "/app/settings", label: "Settings", icon: "settings" },
   ];

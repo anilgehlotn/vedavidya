@@ -24,6 +24,10 @@ Veda Vidya is an independent rebuild of the kind of product offered by acadine.a
   exactly their mistakes, with instant explanations, plus a check-up after `PRACTICE_RETEST_DAYS` (default 7) on the same
   skills. Teachers see completion and the "test → check-up" improvement on those weak spots. This costs one extra AI call
   per student per published test.
+- **Student profile:** each topic is shown as needs practice, improving or strong (or "not enough data yet" with fewer than two
+  questions), with the main mistake and the questions that lost marks. Students practise those questions, and others on the
+  topic from published tests they sat. Choices and numbers are checked by the app; written answers are compared with the
+  solution. It uses no AI, and never shows a question that is also in a test whose results aren't out.
 - **Institute management:** centres, batches, students (bulk add with generated logins), staff, a notice board, and
   roles for admins, teachers and students.
 

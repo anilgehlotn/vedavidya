@@ -3,6 +3,7 @@ import { Link, useParams, useSearchParams } from "react-router-dom";
 import { BarList, Columns, Empty, ErrorState, LineChart, PageSkeleton, PageTitle, ScoreBadge, SkeletonStats, useApi } from "../../components/ui";
 import { useAuth } from "../../lib/auth";
 import { MistakeBars, TopTip } from "./Insights";
+import { TopicProfile, type Profile } from "./Profile";
 
 interface BatchData {
   batch: { id: string; name: string; centre_name: string | null; course: string | null }; student_count: number;
@@ -85,7 +86,7 @@ interface StudentData {
   trend: { test_id: string; title: string; subject: string; date: string; pct: number; class_avg: number }[];
   topics: { topic: string; pct: number }[]; gaps: string[]; average: number | null;
   subjects: { subject: string; avg: number; tests: number }[]; subject: string | null;
-  mistakes: Record<string, number>;
+  mistakes: Record<string, number>; profile?: Profile;
   practice: { sets: number; completed: number; checkups_done: number; before_pct: number | null; after_pct: number | null };
 }
 
@@ -96,11 +97,12 @@ export function StudentReport({ self }: { self?: boolean }) {
   const [subject, setSubject] = useState("");
   const r = useApi<StudentData>(`/analytics/student/${id}${subject ? `?subject=${encodeURIComponent(subject)}` : ""}`);
   if (r.loading) return <PageSkeleton />;
-  if (!r.data) return <><PageTitle title={self ? "My report card" : "Student report"} crumbs={self ? [] : undefined} /><div className="card"><ErrorState error={r.error} onRetry={() => r.reload()} /></div></>;
+  if (!r.data) return <><PageTitle title={self ? "My profile" : "Student report"} crumbs={self ? [] : undefined} /><div className="card"><ErrorState error={r.error} onRetry={() => r.reload()} /></div></>;
   const d = r.data;
+  const topics = d.profile ? [...d.profile.topics].sort((a, b) => a.pct - b.pct) : d.topics; // the same topic spelled two ways counts once
   return (
     <>
-      <PageTitle title={self ? "My report card" : d.student.name} crumbs={self ? [] : undefined} sub={`${d.student.batch_name ?? ""} · Roll ${d.student.roll_no ?? "—"} · ${d.trend.length} tests`}>
+      <PageTitle title={self ? "My profile" : d.student.name} crumbs={self ? [] : undefined} sub={`${d.student.batch_name ?? ""} · Roll ${d.student.roll_no ?? "—"} · ${d.trend.length} tests`}>
         <SubjectPicker subjects={d.subjects} value={subject} onChange={setSubject} />
         <button className="btn btn-ghost no-print" onClick={() => window.print()}>Print</button>
       </PageTitle>
@@ -113,14 +115,15 @@ export function StudentReport({ self }: { self?: boolean }) {
           <div className="grid g3" style={{ marginBottom: 16 }}>
             <div className="card stat"><div className="label">Average score</div><div className="value">{d.average}%</div></div>
             <div className="card stat"><div className="label">Latest test</div><div className="value">{d.trend.at(-1)!.pct}%</div><div className="small muted">class avg {d.trend.at(-1)!.class_avg}%</div></div>
-            <div className="card stat"><div className="label">Strongest topic</div><div className="value" style={{ fontSize: 18, marginTop: 10 }}>{d.topics.at(-1)?.topic ?? "—"}</div></div>
+            <div className="card stat"><div className="label">Strongest topic</div><div className="value" style={{ fontSize: 18, marginTop: 10 }}>{topics.at(-1)?.topic ?? "—"}</div></div>
           </div>
+          {d.profile && <TopicProfile profile={d.profile} self={self} />}
           <div className="grid g2" style={{ marginBottom: 16 }}>
             <div className="card card-pad">
               <div className="row between" style={{ marginBottom: 8 }}><b>Progress</b><div className="row small"><span className="badge violet">● {self ? "Me" : "Student"}</span><span className="badge">● Class average</span></div></div>
               <LineChart labels={d.trend.map((t) => t.title)} series={[{ name: "Student", color: "#ff6a4c", values: d.trend.map((t) => t.pct) }, { name: "Class", color: "#9a96a5", values: d.trend.map((t) => t.class_avg), dashed: true }]} />
             </div>
-            <div className="card card-pad"><b>Topic mastery</b><p className="small muted" style={{ marginBottom: 14 }}>Weakest first</p><BarList items={d.topics.slice(0, 8).map((t) => ({ label: t.topic, value: t.pct }))} /></div>
+            <div className="card card-pad"><b>Topic mastery</b><p className="small muted" style={{ marginBottom: 14 }}>Weakest first</p><BarList items={topics.slice(0, 8).map((t) => ({ label: t.topic, value: t.pct }))} /></div>
           </div>
           <div className="grid g2" style={{ marginBottom: 16 }}>
             <div className="card card-pad"><b>Where {self ? "your" : "the"} marks go</b><p className="small muted" style={{ margin: "4px 0 14px" }}>Marks lost across all tests, by reason</p>

@@ -189,7 +189,7 @@ try {
   const sp = await pageAs(student);
   await sp.goto(BASE + "/app");
   await sp.waitForURL("**/app/my");
-  for (const name of ["My tests", "Report card", "Notices", "Settings", "Logout"]) ok(await visible(side(sp).getByText(name, { exact: true })), `student menu shows ${name}`);
+  for (const name of ["My tests", "My profile", "Notices", "Settings", "Logout"]) ok(await visible(side(sp).getByText(name, { exact: true })), `student menu shows ${name}`);
   ok(!(await side(sp).getByText("Assessments").count()), "students don't see staff menus");
   ok(await visible(sp.locator(".plan-badge", { hasText: /student/i })), "student badge");
   await sp.goto(BASE + "/app/my/report");

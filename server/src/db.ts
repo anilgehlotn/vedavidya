@@ -141,6 +141,19 @@ CREATE TABLE IF NOT EXISTS practice_sets (
 CREATE INDEX IF NOT EXISTS idx_practice_student ON practice_sets(student_id);
 CREATE INDEX IF NOT EXISTS idx_practice_test ON practice_sets(test_id);
 `);
+// Topic practice from the student profile: the latest result on each question (auto = checked by the app, else by the student).
+db.exec(`
+CREATE TABLE IF NOT EXISTS topic_practice (
+  student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  test_id TEXT NOT NULL REFERENCES tests(id) ON DELETE CASCADE,
+  question_id TEXT NOT NULL,
+  org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+  auto INTEGER NOT NULL, correct INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 1,
+  last_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
+  PRIMARY KEY (student_id, test_id, question_id)
+);
+CREATE INDEX IF NOT EXISTS idx_topic_practice_test ON topic_practice(test_id);
+`);
 addColumn("tests", "brief", "TEXT");
 addColumn("tests", "brief_status", "TEXT");
 addColumn("tests", "brief_error", "TEXT");
