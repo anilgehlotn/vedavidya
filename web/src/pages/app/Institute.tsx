@@ -320,9 +320,10 @@ function AiModeCard({ isAdmin, status, onChange }: { isAdmin: boolean; status: A
               ? (credits.data ? `${credits.data.mark_by_mode[m.id]} credit${credits.data.mark_by_mode[m.id] === 1 ? "" : "s"} per sheet` : "")
               : m.id === "budget" && status.settle_doubts ? "max ₹10 per sheet" : m.cost}</span>
           </label>
-          {m.id === "budget" && status.mode === "budget" && !b5On && !status.demo && <label className="row small" style={{ gap: 10, padding: "0 14px 4px 44px", alignItems: "flex-start", cursor: "pointer" }}>
+          {(m.id === "budget" || m.id === "mixed") && status.mode === m.id && !b5On && !status.demo && <label className="row small" style={{ gap: 10, padding: "0 14px 4px 44px", alignItems: "flex-start", cursor: "pointer" }}>
             <input type="checkbox" style={{ marginTop: 3 }} checked={status.settle_doubts} disabled={!isAdmin} onChange={(e) => void settle(e.target.checked)} />
-            <span><b>Let Sonnet decide doubtful answers</b><span className="muted" style={{ display: "block" }}>When Haiku isn't sure, only that answer goes to Sonnet and its mark is final, so you rarely get "to check" answers. Costs about ₹1 more for each doubtful answer.</span></span>
+            <span><b>Let Sonnet decide doubtful answers</b><span className="muted" style={{ display: "block" }}>{m.id === "budget" ? `When Haiku isn't sure, only that answer goes to Sonnet and its mark is final, so you rarely get "to check" answers. Costs about ₹1 more for each doubtful answer.`
+              : `When Haiku and Sonnet give different marks, Sonnet's mark is final, so you rarely get "to check" answers. No extra cost.`}</span></span>
           </label>}</Fragment>
         ))}
         {b5.data?.visible && !status.demo && <Budget5Option info={b5.data} isAdmin={isAdmin} claudeHint={status.own_key ? status.hint : null} onChange={(b) => b5.setData(b)} onClaude={(s) => { onChange(s as AiStatus); void refresh(); }} />}

@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { all, json, one, run, uid } from "../db.js";
 import { staff, requireRole } from "../auth.js";
-import { evaluateSheet, recheckAnswers, identifyPages, AiError, aiModeOf, aiProblem, modelFor, markingCapUsd, spentUsd, recheckTokens, settlesDoubts, markingTokens, MODELS, INR_PER_USD, type PagePart } from "../ai/claude.js";
+import { evaluateSheet, recheckAnswers, identifyPages, AiError, aiModeOf, aiProblem, modelFor, markingCapUsd, spentUsd, recheckTokens, settlesDoubts, sonnetIsFinal, markingTokens, MODELS, INR_PER_USD, type PagePart } from "../ai/claude.js";
 import sharp from "sharp";
 import { groupPages } from "../lib/sheetmap.js";
 import { CreditError } from "../lib/credits.js";
@@ -203,6 +203,8 @@ testRoutes.get("/tests/:id", staff, (req, res) => {
   const attempts = all<any>(`SELECT a.id, a.status, a.score, a.max_score, a.error, a.error_code, a.error_ref, a.reviewed, a.files, a.submitted_at,
       CASE WHEN a.reviewed = 0 AND a.evaluation IS NOT NULL AND json_valid(a.evaluation)
         THEN (SELECT count(*) FROM json_each(a.evaluation, '$.questions') WHERE json_extract(value, '$.needs_review') IN (1, 'true')) ELSE 0 END AS checks,
+      CASE WHEN a.status = 'evaluated' AND a.reviewed = 0 AND a.evaluation IS NOT NULL
+        THEN (SELECT count(*) FROM json_each(a.evaluation, '$.questions') WHERE json_extract(value, '$.needs_review') IN (1, 'true') AND json_extract(value, '$.second_check') IN ('agreed', 'changed')) ELSE 0 END AS second_marked,
       (SELECT d.status FROM documents d WHERE d.attempt_id = a.id AND d.status IN ('queued','processing') ORDER BY d.created_at DESC LIMIT 1) AS processing,
       u.id AS student_id, u.name AS student_name, u.phone, e.parent_phone, e.roll_no, b.name AS batch_name,
       (SELECT token FROM share_tokens s WHERE s.attempt_id = a.id) AS share_token
@@ -584,6 +586,9 @@ function scoreEvaluation(ev: SheetEvaluation, questions: Question[]) {
 // independently, by a stronger model. Big disagreements are flagged for the teacher. ----
 type CheckedQ = SheetEvaluation["questions"][number] & { second_check?: "agreed" | "changed" | "failed"; first_marks?: number; needs_review?: boolean; check_note?: string };
 
+/** Sonnet found this answer and marked it again, so the mark on the sheet is already Sonnet's (or both gave the same). */
+const markedTwice = (qe: CheckedQ) => qe.second_check === "agreed" || qe.second_check === "changed";
+
 /** Marking the model itself wasn't sure of: unclear handwriting (any answer), some doubt on an answer worth 2+ marks, or steps that don't add up. */
 const unsure = (qe: SheetEvaluation["questions"][number], q: Question) =>
   qe.confidence === "low" || (qe.confidence === "medium" && q.marks >= 2)
@@ -660,12 +665,12 @@ export function partsFor(ev: SheetEvaluation, ids: string[], files: string[]): P
   });
 }
 
-/** Budget mode with Sonnet deciding: its mark replaces Haiku's and nothing is left for the teacher. Only an answer Sonnet
+/** With Sonnet deciding: its mark replaces Haiku's and nothing is left for the teacher. Only an answer Sonnet
  *  didn't return, or couldn't find although Haiku gave it marks, still needs a look. */
 export function settleDoubts(ev: SheetEvaluation, second: SheetRecheck | null, ids: string[], questions: Question[]) {
   mergeSecondCheck(ev, second, ids, questions);
   const sure = new Map((second?.questions ?? []).map((q) => [q.question_id, q.confidence]));
-  for (const qe of ev.questions as CheckedQ[]) if (ids.includes(qe.question_id) && (qe.second_check === "agreed" || qe.second_check === "changed")) {
+  for (const qe of ev.questions as CheckedQ[]) if (ids.includes(qe.question_id) && markedTwice(qe)) {
     qe.needs_review = false; qe.check_note = ""; qe.confidence = sure.get(qe.question_id) ?? qe.confidence;
   }
 }
@@ -854,7 +859,7 @@ async function runEvaluation(attemptId: string) {
       }
       // The second check only improves the result: if it fails, the first marking stands (and the reason is logged).
       catch (e) { if ((e as AiError)?.code === "JOB_TIMEOUT") throw e; log.warn("marking.second_check_failed", { attempt: attemptId, code: (e as AiError)?.code, message: (e as Error)?.message }); }
-      (settle ? settleDoubts : mergeSecondCheck)(ev, second, doubtful, questions);
+      (sonnetIsFinal(t.org_id) ? settleDoubts : mergeSecondCheck)(ev, second, doubtful, questions);
     }
     log.info("marking.cost", { attempt: attemptId, org: t.org_id, inr: Math.round(spentUsd() * INR_PER_USD * 100) / 100, cap_inr: Math.round(markingCapUsd(files.length) * INR_PER_USD * 100) / 100, pages: files.length, doubtful: doubtful.length, checked: fit?.ids.length ?? 0 });
     const score = scoreEvaluation(ev, questions);
@@ -1038,6 +1043,22 @@ testRoutes.put("/attempts/:id/evaluation", staff, (req, res) => {
   const score = scoreEvaluation(ev, questionsOf(paper?.sections ?? []));
   run("UPDATE attempts SET evaluation = ?, score = ?, reviewed = 1 WHERE id = ?", JSON.stringify(ev), score, a.id);
   res.json({ ok: true, score });
+});
+
+/** "Use Sonnet's marks": stops asking about answers that Sonnet already marked again. No mark changes (its mark is already the
+ *  one on the sheet) and no AI is used. Answers Sonnet couldn't settle stay on the list. */
+testRoutes.post("/tests/:id/accept-second-check", staff, (req, res) => {
+  if (!one("SELECT id FROM tests WHERE id = ? AND org_id = ?", req.params.id, req.user!.org_id)) return res.status(404).json({ error: "Test not found" });
+  let cleared = 0, left = 0;
+  for (const a of all<{ id: string; evaluation: string }>("SELECT id, evaluation FROM attempts WHERE test_id = ? AND status = 'evaluated' AND reviewed = 0 AND evaluation IS NOT NULL", req.params.id)) {
+    const ev = json<SheetEvaluation | null>(a.evaluation, null), asked = ((ev?.questions ?? []) as CheckedQ[]).filter((q) => q.needs_review), done = asked.filter(markedTwice);
+    left += asked.length - done.length;
+    if (!done.length) continue;
+    for (const q of done) { q.needs_review = false; q.check_note = ""; }
+    cleared += done.length;
+    run("UPDATE attempts SET evaluation = ? WHERE id = ?", JSON.stringify(ev), a.id);
+  }
+  res.json({ cleared, left });
 });
 
 testRoutes.post("/tests/:id/publish", staff, (req, res) => {

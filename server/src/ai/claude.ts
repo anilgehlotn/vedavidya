@@ -40,8 +40,10 @@ export const aiModeOf = (orgId: string): AiMode => {
   const m = one<{ ai_mode: string | null }>("SELECT ai_mode FROM orgs WHERE id = ?", orgId)?.ai_mode;
   return AI_MODE_IDS.find((x) => x === m) ?? "mixed";
 };
-/** Budget mode with "Let Sonnet decide doubtful answers" on: only those answers go to Sonnet, and its mark is final. */
-export const settlesDoubts = (orgId: string) => aiModeOf(orgId) === "budget" && one<{ v: number | null }>("SELECT settle_doubts v FROM orgs WHERE id = ?", orgId)?.v === 1;
+/** "Let Sonnet decide doubtful answers" is on: where Sonnet marked an answer again, its mark is final and the teacher isn't asked. */
+export const sonnetIsFinal = (orgId: string) => ["mixed", "budget"].includes(aiModeOf(orgId)) && one<{ v: number | null }>("SELECT settle_doubts v FROM orgs WHERE id = ?", orgId)?.v === 1;
+/** The same in Budget mode, which has no second check otherwise: only the answers Haiku is unsure of go to Sonnet. */
+export const settlesDoubts = (orgId: string) => aiModeOf(orgId) === "budget" && sonnetIsFinal(orgId);
 /** A page to send, or just the part of it between top and bottom (fractions of its height). */
 export interface PagePart { n: number; file: string; top?: number; bottom?: number }
 const costUsd = (model: string, u: any) => {

@@ -188,7 +188,7 @@ db.exec("CREATE INDEX IF NOT EXISTS idx_tests_org ON tests(org_id)");
 
 // ---- Which Claude models an institute uses, and what each AI request cost (for the monthly bill) ----
 addColumn("orgs", "ai_mode", "TEXT DEFAULT 'mixed'");
-addColumn("orgs", "settle_doubts", "INTEGER DEFAULT 0"); // Budget mode: 1 = Sonnet decides the answers Haiku is unsure of, instead of the teacher
+addColumn("orgs", "settle_doubts", "INTEGER DEFAULT 0"); // Mixed and Budget: 1 = Sonnet decides doubtful answers, instead of the teacher
 db.exec(`CREATE TABLE IF NOT EXISTS ai_usage (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,

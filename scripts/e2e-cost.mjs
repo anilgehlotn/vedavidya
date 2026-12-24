@@ -58,7 +58,23 @@ for (const [i, [name, m, pages]] of cases.entries()) {
     const after = await bill(), qs = a.evaluation?.questions ?? [], cost = sum(after) - sum(before), sonnet = sum(after, "recheck") - sum(before, "recheck"), left = qs.filter((x) => x.needs_review).length, sent = qs.filter((x) => x.second_check).length;
     console.log(`  Budget, Sonnet decides ${on ? "on" : "off"}: Rs ${cost.toFixed(2)} (Sonnet ${sonnet.toFixed(2)}), ${sent} answers sent to Sonnet, ${left} for the teacher`);
     ok(a.status === "evaluated" && cost <= CAP, "marked within the cap"); ok(on ? left === 0 && (sent === 0) === (sonnet === 0) && sent < 29 : sonnet === 0 && sent === 0, on ? "only doubtful answers go to Sonnet and none are left to check" : "off: Sonnet isn't used"); }
-  await call("PUT", "/settings/ai/mode", { token: tok, body: { mode: "mixed" } }); ok((await call("GET", "/settings/ai", { token: tok })).data.settle_doubts === false, "it applies only to Budget"); }
+  await call("PUT", "/settings/ai/mode", { token: tok, body: { mode: "mixed" } }); ok((await call("GET", "/settings/ai", { token: tok })).data.settle_doubts === true, "the switch covers Mixed too");
+  for (const m of ["sonnet", "opus"]) { await call("PUT", "/settings/ai/mode", { token: tok, body: { mode: m } }); ok((await call("GET", "/settings/ai", { token: tok })).data.settle_doubts === false, `it does nothing in ${m} mode, which has no second check`); }
+  await call("PUT", "/settings/ai/mode", { token: tok, body: { mode: "mixed" } }); }
+// Mixed mode, a sheet with unclear handwriting: with the switch off the teacher is asked, and can keep Sonnet's marks in one click; with it on nobody is asked.
+{ const id = atts.find((a) => a.student_name === "Student 2").id, row = async () => (await call("GET", `/tests/${test}`, { token: tok })).data.attempts.find((x) => x.id === id);
+  for (const on of [false, true]) {
+    await call("PUT", "/settings/ai/settle", { token: tok, body: { on } }); await mode({ thinking: 250, lowConfidence: true }); await call("POST", `/tests/${test}/evaluate`, { token: tok, body: { attempt_ids: [id] } });
+    let a; for (let k = 0; k < 150; k++) { a = (await call("GET", `/attempts/${id}`, { token: tok })).data; if (a.status !== "evaluating") break; await new Promise((r) => setTimeout(r, 300)); }
+    const qs = a.evaluation.questions, twice = (x) => ["agreed", "changed"].includes(x.second_check), asked = qs.filter((x) => x.needs_review), r = await row();
+    console.log(`  Mixed, Sonnet decides ${on ? "on" : "off"}: ${qs.filter(twice).length} answers marked twice, ${asked.length} for the teacher, ${asked.filter(twice).length} of them already marked by Sonnet`);
+    ok(r.checks === asked.length && r.second_marked === asked.filter(twice).length, "the test page counts them");
+    if (on) ok(qs.some(twice) && !asked.some(twice), "on: no answer Sonnet marked is left to check");
+    else { ok(asked.some(twice), "off: the teacher is asked"); const s = await call("POST", `/tests/${test}/accept-second-check`, { token: tok }), b = (await call("GET", `/attempts/${id}`, { token: tok })).data, n = await row();
+      ok(s.status === 200 && s.data.cleared >= asked.filter(twice).length && n.second_marked === 0 && n.checks === asked.length - asked.filter(twice).length, "one click keeps Sonnet's marks and leaves the others");
+      ok(b.score === a.score && JSON.stringify(b.evaluation.questions.map((x) => x.marks_awarded)) === JSON.stringify(qs.map((x) => x.marks_awarded)), "and no mark changes");
+      ok((await call("POST", `/tests/nope/accept-second-check`, { token: tok })).status === 404, "an unknown test is refused"); } }
+  await call("PUT", "/settings/ai/settle", { token: tok, body: { on: false } }); await mode({ thinking: 250, lowConfidence: false }); }
 // A reply that is too long is cut off: the sheet is marked again in two halves by itself, still within the cap.
 { await call("PUT", "/settings/ai/mode", { token: tok, body: { mode: "budget" } });
   for (const [who, pages, cut, want] of [["Student 5", 8, 1, "evaluated"], ["Student 1", 4, 1, "evaluated"], ["Student 5", 8, 9, "failed"]]) {

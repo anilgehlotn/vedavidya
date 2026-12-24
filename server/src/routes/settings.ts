@@ -4,7 +4,7 @@ import { z } from "zod";
 import { all, one, run } from "../db.js";
 import { adminOnly, staff } from "../auth.js";
 import { encrypt, decrypt } from "../secrets.js";
-import { verifyKey, forgetClients, aiModeOf, settlesDoubts, MODELS, AI_MODES, AI_MODE_IDS, PRICES, PLATFORM_KEY, type AiMode } from "../ai/claude.js";
+import { verifyKey, forgetClients, aiModeOf, settlesDoubts, sonnetIsFinal, MODELS, AI_MODES, AI_MODE_IDS, PRICES, PLATFORM_KEY, type AiMode } from "../ai/claude.js";
 import { ACTION_LABEL, balance, history, modeMultipliers, orgPrices, prices, markingMultiplier, type Mode } from "../lib/credits.js";
 import { rateLimit } from "../ratelimit.js";
 
@@ -15,7 +15,7 @@ const status = (orgId: string) => {
   const mode = aiModeOf(orgId);
   const own = Boolean(decrypt(o.claude_key_enc));
   // "configured" = AI works for this institute: with its own key, or with the platform key (paid with credits).
-  return { demo: Boolean(o.is_demo), configured: own || Boolean(PLATFORM_KEY), own_key: own, platform_available: Boolean(PLATFORM_KEY), hint: o.claude_key_hint, mode, settle_doubts: settlesDoubts(orgId), models: settlesDoubts(orgId) ? { ...AI_MODES[mode], recheck: MODELS.sonnet } : AI_MODES[mode] };
+  return { demo: Boolean(o.is_demo), configured: own || Boolean(PLATFORM_KEY), own_key: own, platform_available: Boolean(PLATFORM_KEY), hint: o.claude_key_hint, mode, settle_doubts: sonnetIsFinal(orgId), models: settlesDoubts(orgId) ? { ...AI_MODES[mode], recheck: MODELS.sonnet } : AI_MODES[mode] };
 };
 
 settingsRoutes.get("/settings/ai", staff, (req, res) => res.json(status(req.user!.org_id)));
@@ -59,7 +59,7 @@ settingsRoutes.put("/settings/ai/mode", adminOnly, (req, res) => {
   res.json(status(req.user!.org_id));
 });
 
-/** Budget mode: who decides the answers Haiku is unsure of, Sonnet (on) or the teacher (off). */
+/** Mixed and Budget: who decides doubtful answers, Sonnet (on) or the teacher (off). */
 settingsRoutes.put("/settings/ai/settle", adminOnly, (req, res) => {
   const { on } = z.object({ on: z.boolean() }).parse(req.body);
   run("UPDATE orgs SET settle_doubts = ? WHERE id = ?", on ? 1 : 0, req.user!.org_id);

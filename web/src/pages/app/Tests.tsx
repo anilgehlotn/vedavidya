@@ -228,7 +228,7 @@ function NewTestModal({ paperId, onClose }: { paperId: string | null; onClose: (
   );
 }
 
-interface AttemptRow { processing: string | null; checks: number; phone: string | null; parent_phone: string | null; id: string; status: AttemptStatus; score: number | null; max_score: number | null; error: string | null; reviewed: number; files: number; student_id: string; student_name: string; roll_no: string | null; batch_name: string; share_token: string | null }
+interface AttemptRow { processing: string | null; checks: number; second_marked?: number; phone: string | null; parent_phone: string | null; id: string; status: AttemptStatus; score: number | null; max_score: number | null; error: string | null; reviewed: number; files: number; student_id: string; student_name: string; roll_no: string | null; batch_name: string; share_token: string | null }
 interface TestDetailData extends TestRow { duration_min: number; paper: Paper | null; paper_problem: string | null; attempts: AttemptRow[]; uploads: ClassUpload[] }
 
 /** Upload one student's sheet: resumable upload with progress and cancel; pages are processed in the background. */
@@ -341,6 +341,7 @@ export function TestDetail() {
   const [markedBusy, setMarkedBusy] = useState<string | null>(null);
   const [showSteps, setShowSteps] = useState(false);
   const [sendOpen, setSendOpen] = useState(false);
+  const [accepting, setAccepting] = useState(false);
 
   const busy = t.data?.attempts.some((a) => a.status === "evaluating");
   // Keep the page live while sheets are being processed in the background.
@@ -371,6 +372,7 @@ export function TestDetail() {
   const list = d.attempts.filter((a) => filter === "all" || (filter === "check" ? a.checks > 0 : a.status === filter))
     .sort((a, b) => rankOf(a.id) - rankOf(b.id) || String(a.roll_no ?? "").localeCompare(String(b.roll_no ?? ""), undefined, { numeric: true }));
   const toCheck = d.attempts.reduce((t, a) => t + (a.checks || 0), 0);
+  const secondMarked = d.attempts.reduce((t, a) => t + (a.second_marked || 0), 0); // of those, the ones Sonnet already marked again
   const sheetsToCheck = d.attempts.filter((a) => a.checks > 0).length;
   const total = d.paper?.total_marks;
   const offline = d.mode === "offline";
@@ -433,6 +435,12 @@ export function TestDetail() {
     finally { setMarkedBusy(null); }
   };
   const copyLink = (token: string) => { navigator.clipboard?.writeText(`${location.origin}/report/${token}`); setMsg("Parent report link copied."); };
+
+  const acceptSonnet = async () => {
+    setAccepting(true); setErr(null);
+    try { const r = await api<{ cleared: number; left: number }>(`/tests/${d.id}/accept-second-check`, { body: {} }); setMsg(`Done. Sonnet's marks are kept for ${r.cleared} answer${r.cleared === 1 ? "" : "s"}.${r.left ? ` ${r.left} still need${r.left === 1 ? "s" : ""} your check.` : ""}`); t.reload(true); }
+    catch (e) { setErr((e as Error).message); } finally { setAccepting(false); }
+  };
 
   // Where the teacher is in the flow.
   const paperDone = Boolean(d.paper && !d.paper_problem);
@@ -567,6 +575,10 @@ export function TestDetail() {
             {statusCount("failed") > 0 && <button className="badge red badge-btn" onClick={() => setFilter("failed")}>{statusCount("failed")} problem{statusCount("failed") > 1 ? "s" : ""}</button>}
             {toCheck > 0 && <button className="badge amber badge-btn" onClick={() => setFilter("check")}>⚠ {toCheck} to check</button>}
           </div>
+          {secondMarked > 0 && !DEMO && <div className="small" style={{ marginTop: 12 }}>
+            <p className="muted" style={{ marginBottom: 8 }}>Sonnet already marked {secondMarked === toCheck ? (toCheck === 1 ? "this answer" : "all of these") : `${secondMarked} of these`} again, and its marks are the ones on the sheets.</p>
+            <button className="btn btn-ghost btn-sm" disabled={accepting} onClick={() => void acceptSonnet()}>{accepting ? "Saving…" : `Use Sonnet's marks for ${secondMarked === 1 ? "it" : `these ${secondMarked}`}`}</button>
+          </div>}
           {offline && d.uploads.length > 0 && (
             <ul className="upload-list">{d.uploads.map((u) => (
               <li key={u.id}><Icon name="paper" size={15} /><span className="grow ellipsis" title={u.title}>{u.title}</span><span className="small muted">{u.pages} p</span>
