@@ -8,23 +8,24 @@ import type { Section, SheetEvaluation } from "../ai/schemas.js";
 import { aiProblem } from "../ai/claude.js";
 import { refund } from "../lib/credits.js";
 import { AppError } from "../lib/errors.js";
-import { checkStopped, enqueueJob, PermanentError, registerJob, stage } from "../lib/jobs.js";
+import { checkStopped, enqueueJob, latestJob, PermanentError, registerJob, stage } from "../lib/jobs.js";
 import { log } from "../lib/log.js";
 import { queuePracticeForTest } from "../routes/practice.js";
 import { storage } from "../lib/storage.js";
 import "./tables.js";
-import { CAP_INR, IMAGE_TOKENS, INSTANT_LIMITS, JUDGE_EXTRA_OUTPUT, LIMITS, MODE_ID, MODELS, SETUP, type Role, type Speed } from "./config.js";
+import { CAP_INR, CLOSE_LOOK, IMAGE_TOKENS, INSTANT_LIMITS, JUDGE_EXTRA_OUTPUT, JUDGE_LEAST_OUTPUT, LIMITS, MODE_ID, MODELS, SETUP, type Role, type Speed } from "./config.js";
 import { crop, preparePage, toOriginal, type MaskBox, type Page } from "./images.js";
 import { availability, keyFor, missingKey } from "./keys.js";
-import { callsOf, committedInr, forget, lose, markSent, release, reserve, settle } from "./money.js";
+import { callsOf, committedInr, forget, lose, markSent, outputThatFits, release, reserve, settle } from "./money.js";
 import { cropPrompt, RULES, SHAPE, sheetPrompt, type RunQuestion } from "./prompts.js";
 import { claudeBatch, claudeBatchResults, claudeInstant, ProviderError, zaiInstant, type Answer, type Ask } from "./providers.js";
-import { criteriaProblems, decide, disputes, marksFor, parseReads, sheetTotal, type Read, type Reason } from "./rules.js";
+import { criteriaProblems, decide, disputes, gapOf, marksFor, parseReads, sheetTotal, type Read, type Reason } from "./rules.js";
 
 export interface RunRow { id: string; org_id: string; attempt_id: string; speed: Speed; state: string; step: number; questions: string; files: string; geometry: string | null;
-  grader: string | null; checker: string | null; judge: string; notes: string; charge_ref: string | null; context: string | null }
+  grader: string | null; checker: string | null; judge: string; notes: string; charge_ref: string | null; context: string | null; detail: string | null }
 type Reads = { reads: Read[] } | { error: string };
-type Judged = Record<string, { read: Read } | { skipped: string }>;
+type Judged = Record<string, { read: Read; /** Not Sonnet but a closer look by the main examiner. */ close?: true } | { skipped: string }>;
+const NOT_FOUND = "the answer couldn't be found on the pages";
 const ACTIVE = "('queued','grading','checking')";
 const POLL = () => Number(process.env.B5_POLL_SECONDS ?? 30);
 
@@ -99,7 +100,7 @@ const maxInput = (a: Ask, provider: string) => a.images.reduce((t, i) => t + (i.
 
 class Sheet {
   private made: Promise<Page[]> | null = null;
-  constructor(public r: RunRow, public qs: RunQuestion[], public masks: MaskBox[], public subject: string | null, public notes: string | null) {}
+  constructor(public r: RunRow, public qs: RunQuestion[], public masks: MaskBox[], public subject: string | null, public notes: string | null, /** Settling leftover answers of a sheet that is already marked. */ public settling = false) {}
   /** Pages are prepared one at a time (memory), once per job, and only if something is about to be sent. */
   pages() {
     return (this.made ??= (async () => {
@@ -187,8 +188,9 @@ async function strips(s: Sheet, reads: (Read | undefined)[]): Promise<{ jpeg: Bu
   for (const [n, b] of [...at].sort((a, b) => a[0] - b[0])) out.push(await crop(pages[n - 1], b.top, b.bottom));
   return out;
 }
-/** The third look at disputed answers, biggest questions first, for as long as the ₹5 lasts. At half price (batch) every
- *  answer gets its own request. At full price they share one, so that more of them fit; a second try is always separate. */
+/** The third look at disputed answers, widest disagreement first, for as long as the ₹5 lasts. At half price (batch) every
+ *  answer gets its own request. At full price they share one, so that more of them fit; a second try is always separate.
+ *  What Sonnet can't take gets a closer look by the main examiner instead, which costs a few paise. */
 async function judge(s: Sheet): Promise<"done" | "waiting"> {
   const model = SETUP.judge; if (!model) return "done";
   const lim = limitsFor(model, "judge", s.r.speed), speed = speedOf(model, s.r.speed);
@@ -200,11 +202,24 @@ async function judge(s: Sheet): Promise<"done" | "waiting"> {
     together(() => { if (a.usage) settle(callId, a.usage, p.ok ? null : p.error); else lose(callId, p.ok ? null : p.error); if (p.ok) for (const q of qs) save(q.id, { read: p.reads.get(q.id)! }); });
   };
   const r0 = load(s.r.id)!, A = readsOf(r0.grader), B = readsOf(r0.checker);
-  const disputed = s.qs.filter((q) => !q.diagram && disputes(q, A.get(q.id) ?? null, B.get(q.id) ?? null).length).sort((a, b) => b.marks - a.marks);
+  const disputed = s.qs.filter((q) => !q.diagram && disputes(q, A.get(q.id) ?? null, B.get(q.id) ?? null).length).sort((x, y) => gapOf(y, A.get(y.id) ?? null, B.get(y.id) ?? null) - gapOf(x, A.get(x.id) ?? null, B.get(x.id) ?? null) || y.marks - x.marks);
   const cuts = new Map<string, Awaited<ReturnType<typeof strips>>>();
   const askFor = (qs: RunQuestion[]): Ask => { let n = 0;
     return { model, effort: lim.effort, maxOutput: lim.maxOutput + JUDGE_EXTRA_OUTPUT * (qs.length - 1), text: cropPrompt(qs, s.notes),
       images: qs.flatMap((q) => cuts.get(q.id)!.map((c) => ({ ...c, label: `Page ${++n}${qs.length > 1 ? ` (answer to question ${q.id})` : ""}` }))) }; };
+  const closeLook = async (q: RunQuestion, why: string) => {
+    const m = SETUP.grader, key = `close:${s.qs.indexOf(q)}:1`, was = callsOf(s.r.id).find((c) => c.call_key === key);
+    if (was && was.cost_inr === null) lose(was.id, "The server stopped during this request");
+    if (was || MODELS[m].provider !== "claude") return save(q.id, { skipped: why });
+    const ask: Ask = { ...askFor([q]), model: m, ...CLOSE_LOOK };
+    const h = reserve({ orgId: s.r.org_id, attemptId: s.r.attempt_id, runId: s.r.id, key, model: m, speed: "instant", maxInput: maxInput(ask, "claude"), maxOutput: ask.maxOutput });
+    if (!h.ok) return save(q.id, { skipped: why });
+    stage("a closer look at one answer");
+    try {
+      const a = await claudeInstant(needKey(m, s.r.org_id), ask), p = a.ok ? parseReads(a.text, [q], ask.images.length) : { ok: false as const, error: a.error };
+      together(() => { if (a.usage) settle(h.id, a.usage, p.ok ? null : p.error); else lose(h.id, p.ok ? null : p.error); save(q.id, p.ok ? { read: p.reads.get(q.id)!, close: true } : { skipped: why }); });
+    } catch (e) { sendFailed([h.id], e); save(q.id, { skipped: why }); }
+  };
   for (;;) {
     checkStopped();
     const open = judgeCalls().filter((c) => c.state === "reserved" || c.state === "sent");
@@ -217,25 +232,33 @@ async function judge(s: Sheet): Promise<"done" | "waiting"> {
     }
     const done = json<Judged>(load(s.r.id)!.judge, {}), before = judgeCalls(), tries = (q: RunQuestion) => before.filter((c) => qsOf(c).includes(q)).length, todo: RunQuestion[] = [];
     for (const q of disputed.filter((q) => !done[q.id])) {
-      if (tries(q) >= 2) { save(q.id, { skipped: "the third check failed twice" }); continue; }
       if (!cuts.has(q.id)) cuts.set(q.id, await strips(s, [A.get(q.id), B.get(q.id)]));
-      if (cuts.get(q.id)!.length) todo.push(q); else save(q.id, { skipped: "the answer couldn't be found on the pages" });
+      if (!cuts.get(q.id)!.length) save(q.id, { skipped: NOT_FOUND });
+      else if (tries(q) >= 2) await closeLook(q, "the third check failed twice");
+      else todo.push(q);
     }
     if (!todo.length) return "done";
     const key = needKey(model, s.r.org_id), send: { id: number; qs: RunQuestion[]; ask: Ask }[] = [];
-    const hold = (qs: RunQuestion[]) => { const ask = askFor(qs), h = reserve({ orgId: s.r.org_id, attemptId: s.r.attempt_id, runId: s.r.id, key: `judge:${qs.map((q) => s.qs.indexOf(q)).join("+")}:${tries(qs[0]) + 1}`, model, speed, maxInput: maxInput(ask, "claude"), maxOutput: ask.maxOutput });
-      if (h.ok) send.push({ id: h.id, qs, ask }); return h.ok; };
+    /** Holds the money for one request. With `shrink`, the reply may be shorter if only that fits. */
+    const hold = (qs: RunQuestion[], shrink: boolean) => {
+      const ask = askFor(qs), size = maxInput(ask, "claude"), fits = outputThatFits(s.r.id, model, speed, size);
+      if (shrink && fits < ask.maxOutput && fits >= JUDGE_LEAST_OUTPUT[0] + JUDGE_LEAST_OUTPUT[1] * (qs.length - 1)) ask.maxOutput = fits;
+      const h = reserve({ orgId: s.r.org_id, attemptId: s.r.attempt_id, runId: s.r.id, key: `judge:${qs.map((q) => s.qs.indexOf(q)).join("+")}:${tries(qs[0]) + 1}`, model, speed, maxInput: size, maxOutput: ask.maxOutput });
+      if (h.ok) send.push({ id: h.id, qs, ask });
+      return h.ok;
+    };
+    let left: RunQuestion | null = null; // doesn't fit even alone
     if (speed === "instant") {
       const fresh = todo.filter((q) => !tries(q)); let group = fresh.length ? fresh : todo.slice(0, 1);
-      while (group.length && !hold(group)) { if (group.length === 1) save(group[0].id, { skipped: `the ₹${CAP_INR} limit was reached` }); group = group.slice(0, -1); } // the smallest questions wait: there may be room once the real cost is known
-      if (!send.length) continue;
+      while (group.length && !hold(group, true)) { if (group.length === 1) left = group[0]; group = group.slice(0, -1); } // the narrowest disputes wait: there may be room once the real cost is known
     } else for (const q of todo) {
-      if (hold([q])) continue;
-      if (send.length) break; // calls being sent now are counted at their worst case, so there may be room again later
-      save(q.id, { skipped: `the ₹${CAP_INR} limit was reached` });
+      if (hold([q], !send.length)) continue;
+      if (!send.length) left = q; // else: calls being sent now are counted at their worst case, so there may be room again later
+      break;
     }
-    if (!send.length) return "done";
-    const count = send.reduce((t, x) => t + x.qs.length, 0); setState(s.r.id, "checking"); stage(`third check of ${count} answer${count > 1 ? "s" : ""}`);
+    if (left) await closeLook(left, `the ₹${CAP_INR} limit was reached`);
+    if (!send.length) continue;
+    const count = send.reduce((t, x) => t + x.qs.length, 0); if (!s.settling) setState(s.r.id, "checking"); stage(`third check of ${count} answer${count > 1 ? "s" : ""}`);
     try {
       if (speed === "batch") { const id = await claudeBatch(key, send.map((x) => ({ id: `c${x.id}`, ask: x.ask }))); together(() => send.forEach((x) => markSent(x.id, id))); return "waiting"; }
       for (const x of send) take(x.id, x.qs, await claudeInstant(key, x.ask), x.ask.images.length);
@@ -245,14 +268,14 @@ async function judge(s: Sheet): Promise<"done" | "waiting"> {
 
 const WHY: Record<Reason, string> = { marks_differ: "the examiners gave different marks", code_check: "a sum, value or unit doesn't match the marks", unreadable: "the writing is hard to read",
   missing: "only one examiner found this answer", wrong_place: "the examiners found this answer in different places", one_reader: "only one examiner marked this answer" };
-/** Decides every mark, and saves the result in the same form as the other modes so every screen and report can show it. */
-function finish(s: Sheet) {
-  stage("working out the score");
+const thirdOf = (j: Judged[string] | undefined) => (j && "read" in j ? { read: j.read, strong: !j.close } : { read: null, strong: true });
+/** Decides every mark, in the same form as the other modes so every screen and report can show it. */
+function outcome(s: Sheet) {
   const r = load(s.r.id)!, A = readsOf(r.grader), B = readsOf(r.checker), J = json<Judged>(r.judge, {});
   if (!A.size && !B.size) throw new PermanentError(json<string[]>(r.notes, []).join(". ") || "Neither examiner could mark this sheet", "AI_ERROR");
   const geo = json<Pick<Page, "angle" | "w0" | "h0">[]>(r.geometry, []), detail: unknown[] = [];
   const questions = s.qs.map((q) => {
-    const a = A.get(q.id) ?? null, b = B.get(q.id) ?? null, j = J[q.id], c = j && "read" in j ? j.read : null, why = disputes(q, a, b), out = decide(q, a, b, c);
+    const a = A.get(q.id) ?? null, b = B.get(q.id) ?? null, j = J[q.id], { read: c, strong } = thirdOf(j), why = disputes(q, a, b), out = decide(q, a, b, c, strong);
     const used = (out.by === "judge" ? c : null) ?? [a, b, c].find((x) => x && marksFor(q, x) === out.marks) ?? a ?? b!, placed = a?.page ? a : b?.page ? b : used, blank = used.status === "unanswered";
     const spot = (y: number, n: number) => (geo[n - 1] ? toOriginal(geo[n - 1], 0.9, y) : { x: 0.9, y });
     const end = placed.page ? spot(placed.bottom, placed.end_page) : { x: 0, y: 0 }, start = placed.page && placed.page === placed.end_page ? spot(placed.top, placed.page).y : 0;
@@ -260,7 +283,7 @@ function finish(s: Sheet) {
     const where = !placed.page ? [] : Array.from({ length: Math.min(3, Math.max(0, placed.end_page - placed.page) + 1) }, (_, i) => { const n = placed.page + i;
       return { page: n, top: n === placed.page ? spot(placed.top, n).y : 0, bottom: n === placed.end_page ? spot(placed.bottom, n).y : 1 }; });
     detail.push({ question_id: q.id, where, max: q.marks, final: out.marks, by: out.by, disputed: why, review: out.review ? (q.diagram ? out.review : `${out.review}${extra}`) : null,
-      examiners: ([["grader", a], ["checker", b], ["judge", c]] as const).flatMap(([role, x]) => (x ? [{ role, model: MODELS[SETUP[role]!].label, marks: marksFor(q, x), status: x.status, quote: x.quote, criteria_met: x.criteria_met, reason: x.reason, page: role === "judge" ? null : x.page }] : [])) });
+      examiners: ([["grader", a], ["checker", b], ["judge", c]] as const).flatMap(([role, x]) => (x ? [{ role: role === "judge" && !strong ? "close" : role, model: MODELS[role === "judge" && !strong ? SETUP.grader : SETUP[role]!].label, marks: marksFor(q, x), status: x.status, quote: x.quote, criteria_met: x.criteria_met, reason: x.reason, page: role === "judge" ? null : x.page }] : [])) });
     const right = q.type === "mcq" && q.correct_option !== null ? out.marks >= q.marks : null;
     return { question_id: q.id, attempted: !blank, transcription: used.quote,
       steps: q.criteria.map((k) => ({ step: k.text, max_marks: k.marks, awarded: !blank && (right ?? used.criteria_met.includes(k.id)) ? k.marks : 0, comment: "" })),
@@ -269,6 +292,11 @@ function finish(s: Sheet) {
       mistake_note: out.marks >= q.marks || blank ? "" : used.reason, location: { page: blank ? 0 : placed.end_page, top: start, bottom: end.y, mark_x: end.x, mark_y: end.y }, annotations: [],
       ai_marks: out.marks, needs_review: Boolean(out.review), check_note: !out.review ? "" : q.diagram ? "Diagram question: please mark this one yourself." : `Please check: ${WHY[why[0]] ?? "the examiners disagreed"}.` };
   });
+  return { r, questions, detail };
+}
+function finish(s: Sheet) {
+  stage("working out the score");
+  const { r, questions, detail } = outcome(s);
   const review = questions.filter((q) => q.needs_review).length, score = sheetTotal(questions.map((q) => q.marks_awarded)), max = s.qs.reduce((t, q) => t + q.marks, 0), cost = committedInr(r.id);
   const ev = { student_name_on_sheet: null, questions, overall_feedback: "", strengths: [], gaps: [], meta: { mode: MODE_ID, model: SETUP.grader, recheck_model: SETUP.judge, marked_at: new Date().toISOString(), grading: "whole", pages: json<string[]>(r.files, []).length } } as unknown as SheetEvaluation;
   checkStopped();
@@ -289,13 +317,16 @@ function finish(s: Sheet) {
   if (cost > CAP_INR) log.error("b5.over_limit", { run: r.id, inr: cost }); // a provider counted more tokens than its documented maximum
 }
 
-/** Takes a run as far as it can go now: to the end, or until Claude's batch has to be waited for. */
-async function advance(r: RunRow) {
+function sheetOf(r: RunRow, settling = false): Sheet | null {
   const t = one<any>("SELECT t.id, p.subject, p.marking_notes FROM attempts a JOIN tests t ON t.id = a.test_id JOIN question_papers p ON p.id = t.paper_id WHERE a.id = ?", r.attempt_id);
-  if (!t) return { skipped: "test deleted" };
+  if (!t) return null;
   const masks = boxesOf(t.id);
   if (!masks.length) throw new PermanentError("The name box isn't marked for this test, so nothing was sent.", "B5_NOT_READY");
-  const s = new Sheet(r, json<RunQuestion[]>(r.questions, []), masks, t.subject, t.marking_notes);
+  return new Sheet(r, json<RunQuestion[]>(r.questions, []), masks, t.subject, t.marking_notes, settling);
+}
+/** Takes a run as far as it can go now: to the end, or until Claude's batch has to be waited for. */
+async function advance(r: RunRow) {
+  const s = sheetOf(r); if (!s) return { skipped: "test deleted" };
   if (r.state === "queued") setState(r.id, "grading");
   const a = await examine(s, "grader"), b = await examine(s, "checker"); // the second is read while the first waits in Claude's batch queue
   const waiting = a === "waiting" || b === "waiting" || (await judge(s)) === "waiting";
@@ -327,5 +358,45 @@ registerJob<{ run_id: string; step: number }>("b5_step", {
     run("UPDATE b5_runs SET state = 'failed', error = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?", text, r.id);
     run("UPDATE attempts SET status = 'failed', error = ?, error_code = ?, error_ref = ? WHERE id = ?", text, info.code, info.errorId, r.attempt_id);
     refund(r.org_id, r.charge_ref, "Refund: the sheet couldn't be marked");
+  },
+});
+
+// ---- Settling what is left on a sheet that is already marked, with what is left of its ₹5 ----
+const settleKey = (attemptId: string) => `b5settle:${attemptId}`;
+/** Answers still waiting for the teacher that a further look, or the current rules, could settle. */
+export function settleable(r: RunRow, waiting: string[]): string[] {
+  const A = readsOf(r.grader), B = readsOf(r.checker), J = json<Judged>(r.judge, {}), qs = json<RunQuestion[]>(r.questions, []), looked = new Set(callsOf(r.id).filter((c) => c.call_key.startsWith("close:")).map((c) => Number(c.call_key.split(":")[1])));
+  return qs.filter((q, i) => { const j = J[q.id], { read, strong } = thirdOf(j);
+    return waiting.includes(q.id) && !q.diagram && (!j || "skipped" in j ? j?.skipped !== NOT_FOUND && !looked.has(i) : !decide(q, A.get(q.id) ?? null, B.get(q.id) ?? null, read, strong).review); }).map((q) => q.id);
+}
+export const settleState = (attemptId: string) => { const j = latestJob(settleKey(attemptId)), busy = Boolean(j && ["queued", "processing"].includes(j.status)); return { busy, error: !busy && j?.status === "failed" ? j.last_error : null }; };
+export const startSettling = (r: RunRow) => enqueueJob("b5_settle", { run_id: r.id }, { orgId: r.org_id, dedupeKey: settleKey(r.attempt_id), maxAttempts: 3 });
+registerJob<{ run_id: string }>("b5_settle", {
+  concurrency: 2, describe: ({ run_id }) => `Budget ₹5 settling ${run_id}`,
+  run: async ({ run_id }) => {
+    const r = load(run_id), current = () => { const a = one<any>("SELECT status, files, evaluation FROM attempts WHERE id = ?", r!.attempt_id), last = one<{ id: string }>("SELECT id FROM b5_runs WHERE attempt_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", r!.attempt_id);
+      const ev = json<any>(a?.evaluation, null); return a?.status === "evaluated" && a.files === r!.files && ev?.meta?.mode === MODE_ID && last?.id === r!.id ? ev : null; };
+    const gone = () => new PermanentError("This sheet has been marked again or changed, so nothing was settled.", "B5_NOT_READY");
+    if (!r || !current()) throw gone();
+    if (working.has(run_id)) throw new AppError("B5_IN_PROGRESS", "This sheet is already being worked on.", { retryable: true, busy: true });
+    working.add(run_id);
+    try {
+      const s = sheetOf({ ...r, speed: "instant" }, true); if (!s) throw gone();
+      const todo = settleable(r, current().questions.filter((q: any) => q.needs_review).map((q: any) => q.question_id)), J = json<Judged>(r.judge, {});
+      for (const q of s.qs) { const j = J[q.id]; if (j && "skipped" in j) { if (todo.includes(q.id)) delete J[q.id]; } } // looked at once more; the rest keep their reason
+      run("UPDATE b5_runs SET judge = ? WHERE id = ?", JSON.stringify(J), r.id);
+      await judge(s);
+      checkStopped();
+      const out = outcome(s), ev = current(); if (!ev) throw gone();
+      const fresh = new Map(out.questions.map((q) => [q.question_id, q])), was = json<any[]>(load(r.id)!.detail, []), now = new Map((out.detail as any[]).map((d) => [d.question_id, d])), open = new Set(ev.questions.filter((q: any) => q.needs_review).map((q: any) => q.question_id));
+      ev.questions = ev.questions.map((q: any) => (open.has(q.question_id) ? fresh.get(q.question_id) ?? q : q)); // what the teacher has decided stays
+      const left = ev.questions.filter((q: any) => q.needs_review).length;
+      together(() => {
+        run("UPDATE attempts SET evaluation = ?, score = ? WHERE id = ?", JSON.stringify(ev), sheetTotal(ev.questions.map((q: any) => q.marks_awarded)), r.attempt_id);
+        run("UPDATE b5_runs SET state = ?, detail = ? WHERE id = ?", left ? "needs_review" : "done", JSON.stringify(was.map((d) => (open.has(d.question_id) ? now.get(d.question_id) ?? d : d))), r.id);
+      });
+      log.info("b5.settled", { run: r.id, before: open.size, left, inr: Math.round(committedInr(r.id) * 100) / 100 });
+      return { left };
+    } finally { working.delete(run_id); }
   },
 });

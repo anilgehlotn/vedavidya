@@ -46,6 +46,11 @@ export const LIMITS: Record<string, Partial<Record<Role, Limits>>> = {
 /** Instant: all disputed answers of a sheet share one third check, because separate full-price ones don't fit in ₹5.
  *  Each answer after the first may add this much to the reply. */
 export const JUDGE_EXTRA_OUTPUT = 400;
+/** When a full third check doesn't fit in what is left, its reply may be cut to this much, plus the second number per further answer. */
+export const JUDGE_LEAST_OUTPUT = [900, 300] as const;
+/** When there isn't even room for that, the main examiner looks again at the cut-out alone, for a few paise. That counts
+ *  as a third opinion, not as the deciding one. Always at the normal price, so nothing has to be waited for. */
+export const CLOSE_LOOK: Limits = { effort: "medium", maxOutput: 3_000 };
 export const CAP_INR = 5, DEFAULT_USD_INR = 92.8;
 /** "Instant" costs twice as much on Claude, so it thinks less and may write less. */
 export const INSTANT_LIMITS: Limits = { effort: "low", maxOutput: 20_000 };

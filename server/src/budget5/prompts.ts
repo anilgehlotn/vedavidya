@@ -43,7 +43,7 @@ export const cropPrompt = (qs: RunQuestion[], notes: string | null | undefined) 
   `\n\nQuestion${qs.length > 1 ? "s" : ""} and criteria (JSON):\n${key(qs)}\n\n` +
   (notes?.trim() ? `The teacher's own marking rules (follow them when judging the criteria):\n${notes.trim()}\n\n` : "") +
   (qs.length === 1 ? "Judge this one question. Count the images as Page 1, Page 2 and so on." : "Judge every question above, in order, exactly once, each only from its own pictures. Use the 'Page N' numbers in the labels.") +
-  " If the answer isn't visible, use status unreadable.";
+  " If the answer isn't visible, use status unreadable. Keep quote under 25 words, and reason and feedback under 15 words each.";
 
 export const runQuestion = (q: Question, own: Pick<B5Question, "criteria" | "diagram" | "unit">): RunQuestion => ({ id: q.id, type: q.type, marks: q.marks, negative_marks: q.negative_marks,
   correct_option: q.correct_option, numeric_answer: q.numeric_answer, text: q.text, options: q.options, solution: q.solution, criteria: own.criteria, diagram: own.diagram, unit: own.unit });

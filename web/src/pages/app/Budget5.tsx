@@ -42,7 +42,7 @@ export function Budget5Option({ info, isAdmin, claudeHint, onChange, onClaude }:
     <label className={`mode-opt ${info.chosen ? "on" : ""}`}>
       <input type="radio" name="ai-mode" checked={Boolean(info.chosen)} disabled={!isAdmin || !!busy} onChange={pick} />
       <span className="grow"><b>{info.name}</b>{info.testing && <span className="badge amber" style={{ marginLeft: 6 }}>Testing: only you see this</span>}
-        <span className="small muted" style={{ display: "block" }}>{info.text}. Two AIs mark every sheet separately. Slower: results can take up to 24 hours. When they don't agree, Sonnet decides while the ₹{info.cap} lasts. Diagrams and anything it can't settle go to a teacher.</span>
+        <span className="small muted" style={{ display: "block" }}>{info.text}. Two AIs mark every sheet separately. Slower: results can take up to 24 hours. When they don't agree, Sonnet decides while the ₹{info.cap} lasts, then Haiku takes a closer look. Diagrams and anything they can't settle go to a teacher.</span>
         {info.missing && <span className="small" style={{ display: "block", color: "var(--red)" }}>{info.missing}.</span>}</span>
       <span className="small" style={{ whiteSpace: "nowrap" }}>max ₹{info.cap} per sheet</span>
     </label>
@@ -67,7 +67,7 @@ export function Budget5Option({ info, isAdmin, claudeHint, onChange, onClaude }:
 // ---- Providers (app owner) ----
 interface Provider { id: string; label: string; base_url: string | null; state: "ready" | "locked" | "unconfirmed"; note: string; saved: boolean; last4: string | null; enabled: boolean; readable: boolean; tested_at: string | null; test_error: string | null }
 interface Providers { availability: "off" | "test" | "own" | "on"; usd_inr: number; default_usd_inr: number; cap: number; roles: { role: string; model: string | null }[]; providers: Provider[] }
-const ROLE: Record<string, string> = { grader: "Main examiner", checker: "Second examiner", judge: "Disputed answers" };
+const ROLE: Record<string, string> = { grader: "Main examiner", checker: "Second examiner", judge: "Disputed answers", close: "Closer look" };
 export function AiProviders() {
   const { user } = useAuth(), p = useApi<Providers>(user?.is_super_admin ? "/admin/providers" : null), toast = useToast();
   const [keys, setKeys] = useState<Record<string, string>>({}), [busy, setBusy] = useState(""), [rate, setRate] = useState("");
@@ -237,7 +237,7 @@ function Permission({ rows, onClose }: { rows: Row[]; onClose: () => void }) {
 // ---- Teacher review of one sheet ----
 interface Exam { role: string; model: string; marks: number; status: string; quote: string; criteria_met: string[]; reason: string }
 interface RevQ { question_id: string; max: number; final: number; marks: number; by: string; review: string | null; needs_review: boolean; where: unknown[]; examiners: Exam[]; criteria: { id: string; text: string; marks: number }[] }
-interface Rev { marked: boolean; state: string; notes: string[]; cost_inr: number; cap: number; questions: RevQ[]; calls: { call_key: string; model: string; speed: string; state: string; cost_inr: number | null; reserved_inr: number; input_tokens: number | null; output_tokens: number | null; thinking_tokens: number | null }[];
+interface Rev { marked: boolean; settling: boolean; settle_error: string | null; settleable: number; state: string; notes: string[]; cost_inr: number; cap: number; questions: RevQ[]; calls: { call_key: string; model: string; speed: string; state: string; cost_inr: number | null; reserved_inr: number; input_tokens: number | null; output_tokens: number | null; thinking_tokens: number | null }[];
   history: { question_id: string; old_marks: number; new_marks: number; note: string | null; at: string; teacher: string | null }[] }
 export function Budget5Review({ attemptId, mode, onSaved }: { attemptId: string; mode?: string; onSaved: () => void }) {
   const { user } = useAuth();
@@ -246,7 +246,9 @@ export function Budget5Review({ attemptId, mode, onSaved }: { attemptId: string;
   return <>{<p className="small muted" style={{ marginTop: 0 }}>AI helped to mark this sheet. A teacher can check and change any mark.</p>}{user!.role !== "student" && <Review attemptId={attemptId} onSaved={onSaved} />}</>;
 }
 function Review({ attemptId, onSaved }: { attemptId: string; onSaved: () => void }) {
-  const r = useApi<Rev>(`/attempts/${attemptId}/budget5`), [all, setAll] = useState(false);
+  const r = useApi<Rev>(`/attempts/${attemptId}/budget5`), [all, setAll] = useState(false), [busy, setBusy] = useState(false), [err, setErr] = useState<string | null>(null), settling = Boolean(r.data?.settling);
+  useEffect(() => { if (!settling) return; const t = setInterval(() => r.reload(true), 2500); return () => { clearInterval(t); onSaved(); }; }, [settling]); // eslint-disable-line react-hooks/exhaustive-deps
+  const settle = async () => { setBusy(true); setErr(null); try { await api(`/attempts/${attemptId}/budget5/settle`, { body: {} }); r.reload(true); } catch (e) { setErr((e as Error).message); } finally { setBusy(false); } };
   if (r.loading) return <Loading />;
   if (!r.data) return <ErrorState error={r.error} onRetry={() => r.reload()} />;
   if (!r.data.marked) return null;
@@ -254,6 +256,10 @@ function Review({ attemptId, onSaved }: { attemptId: string; onSaved: () => void
   return (<section className="stack no-print" style={{ marginBottom: 16 }} aria-label="Budget ₹5 review">
     <div className="card card-pad"><div className="row between wrap"><b>{todo.length ? `${todo.length} answer${todo.length > 1 ? "s" : ""} for you to decide` : "✓ Nothing left to decide"}</b><span className="small">AI cost <b>{rs(d.cost_inr)}</b> of ₹{d.cap}</span></div>
       {d.notes.map((n) => <p key={n} className="small" style={{ color: "var(--amber)", margin: "6px 0 0" }}>{n}</p>)}
+      {d.settling ? <div className="row small" style={{ gap: 8, margin: "10px 0" }}><span className="spinner" />The AI is taking another look. This takes about a minute.</div>
+        : d.settleable > 0 && <div className="row wrap" style={{ gap: 10, margin: "10px 0" }}><button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void settle()}>Let the AI settle {d.settleable === 1 ? "1 answer" : `${d.settleable} answers`}</button>
+          <span className="small muted">Uses only what is left of this sheet's ₹{d.cap} ({rs(Math.max(0, d.cap - d.cost_inr))} at most). Marks you have set stay.</span></div>}
+      <ErrorBox error={err ?? (d.settling ? null : d.settle_error)} />
       <button className="btn-link small" onClick={() => setAll(!all)}>{all ? "Show only answers to decide" : "Show every question"}</button>
       <details className="small"><summary>Cost details</summary><div className="table-wrap"><table className="t"><thead><tr><th>Request</th><th>Model</th><th>Tokens in / out (thinking)</th><th>Cost</th></tr></thead><tbody>{d.calls.map((c) => <tr key={c.call_key}><td>{ROLE[c.call_key.split(":")[0]]}{c.state === "failed" ? " (failed)" : ""}</td><td>{c.model}{c.speed === "batch" ? " · batch" : ""}</td><td>{c.input_tokens == null ? "not known, counted at the maximum" : `${c.input_tokens} / ${c.output_tokens} (${c.thinking_tokens})`}</td><td>{rs(c.cost_inr ?? c.reserved_inr)}</td></tr>)}</tbody></table></div></details>
       {d.history.length > 0 && <details className="small"><summary>Changes by teachers ({d.history.length})</summary>{d.history.map((h, i) => <div key={i} className="muted" style={{ padding: "3px 0" }}>Question {num.get(h.question_id)}: {h.old_marks === h.new_marks ? `kept at ${h.new_marks}` : `${h.old_marks} → ${h.new_marks}`} by {h.teacher ?? "a removed teacher"}, {day(h.at)}{h.note ? ` · "${h.note}"` : ""}</div>)}</details>}</div>

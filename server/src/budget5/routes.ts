@@ -11,7 +11,7 @@ import { rateLimit } from "../ratelimit.js";
 import { isSuperAdmin, superAdmin } from "../routes/admin.js";
 import { CAP_INR, DEFAULT_USD_INR, MODE_ID, MODE_NAME, MODELS, PROVIDERS, SETUP, type ProviderId } from "./config.js";
 import { makeCriteria, paperOf } from "./criteria.js";
-import { boxesOf, hasConsent, paperHash, startProblem, startRun } from "./engine.js";
+import { boxesOf, hasConsent, paperHash, settleable, settleState, startProblem, startRun, startSettling } from "./engine.js";
 import { preparePage } from "./images.js";
 import { availability, keyFor, keyStatus, missingKey, orgKey, orgKeyStatus, orgKeyTested, removeOrgKey, saveKey, saveOrgKey, sharedKey } from "./keys.js";
 import { usdInr } from "./money.js";
@@ -190,9 +190,18 @@ budget5Routes.get("/attempts/:id/budget5", staff, only, (req, res) => {
   const r = shown(a); if (!r) return res.json({ marked: false });
   const ev = json<any>(a.evaluation, null), calls = all<any>("SELECT call_key, model, speed, state, cost_inr, reserved_inr, input_tokens, output_tokens, thinking_tokens, error FROM b5_calls WHERE run_id = ? ORDER BY id", r.id);
   const detail = json<any[]>(r.detail, []).map((d) => { const q = ev.questions.find((x: any) => x.question_id === d.question_id); return { ...d, criteria: json<RunQuestion[]>(r.questions, []).find((x) => x.id === d.question_id)?.criteria ?? [], marks: q?.marks_awarded ?? d.final, needs_review: Boolean(q?.needs_review) }; });
-  res.json({ marked: true, state: r.state, notes: json<string[]>(r.notes, []), cost_inr: calls.reduce((t, c) => t + (c.cost_inr ?? c.reserved_inr), 0), cap: CAP_INR, questions: detail,
+  const waiting = ev.questions.filter((q: any) => q.needs_review).map((q: any) => q.question_id), job = settleState(a.id);
+  res.json({ marked: true, settling: job.busy, settle_error: job.error, settleable: settleable(r, waiting).length, state: r.state, notes: json<string[]>(r.notes, []), cost_inr: calls.reduce((t, c) => t + (c.cost_inr ?? c.reserved_inr), 0), cap: CAP_INR, questions: detail,
     calls: calls.map((c) => ({ ...c, model: MODELS[c.model]?.label ?? c.model })),
     history: all("SELECT v.question_id, v.old_marks, v.new_marks, v.note, v.at, u.name AS teacher FROM b5_reviews v LEFT JOIN users u ON u.id = v.teacher_id WHERE v.attempt_id = ? ORDER BY v.id DESC", a.id) });
+});
+/** Lets the AI settle the answers that are left, with what is left of this sheet's ₹5. Marks the teacher has set stay. */
+budget5Routes.post("/attempts/:id/budget5/settle", staff, only, (req, res) => {
+  const a = sheet(req); if (!a) return res.status(404).json({ error: "Not found" });
+  const r = shown(a); if (!r) return res.status(409).json({ error: "This sheet isn't marked with Budget ₹5 any more. Refresh the page." });
+  const problem = missingKey(a.org_id); if (problem) return res.status(400).json({ error: `${problem}.` });
+  if (!settleable(r, json<any>(a.evaluation, null).questions.filter((q: any) => q.needs_review).map((q: any) => q.question_id)).length) return res.status(400).json({ error: "The AI can't settle any more answers on this sheet. Please decide them yourself." });
+  startSettling(r); res.json({ settling: true });
 });
 /** The student's own answer, cut from the original page. Only for staff. */
 budget5Routes.get("/attempts/:id/budget5/crop/:q/:part", staff, only, wrap(async (req, res) => {

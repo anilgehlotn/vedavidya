@@ -29,6 +29,12 @@ export const worstCaseInr = (model: string, speed: Speed, maxInput: number, maxO
 export const committedInr = (runId: string) =>
   one<{ t: number | null }>("SELECT sum(coalesce(cost_inr, reserved_inr)) t FROM b5_calls WHERE run_id = ?", runId)?.t ?? 0;
 
+/** The longest reply that still fits in what is left of the ₹5, for a request of this size. */
+export function outputThatFits(runId: string, model: string, speed: Speed, maxInput: number) {
+  const room = CAP_INR - committedInr(runId) - worstCaseInr(model, speed, maxInput, 0);
+  return Math.max(0, Math.floor(room / worstCaseInr(model, speed, 0, 1) - 0.01));
+}
+
 export interface CallPlan { orgId: string; attemptId: string; runId: string; key: string; model: string; speed: Speed; maxInput: number; maxOutput: number }
 export type Reservation = { ok: true; id: number } | { ok: false; why: "over_limit" | "already_made" };
 /** Holds the worst-case cost of a call. Synchronous, so two calls can't both take the last of the money. */

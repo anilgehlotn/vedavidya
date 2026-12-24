@@ -123,10 +123,13 @@ export function disputes(q: B5Question, a: Read | null, b: Read | null): Reason[
   return [...out];
 }
 
+/** How far apart two examiners are, in marks. The widest disputes are looked at first. */
+export const gapOf = (q: B5Question, a: Read | null, b: Read | null) => (a && b ? Math.abs(marksFor(q, a) - marksFor(q, b)) : q.marks);
+
 export type Outcome = { marks: number; by: "grader" | "two_agree" | "judge"; review: null } | { marks: number; by: "teacher"; review: string };
 /** The final mark, or a reason for the teacher to decide. `marks` is then only the main examiner's suggestion.
- *  A disputed answer gets the mark two examiners share, or else the third examiner's (the strongest model). */
-export function decide(q: B5Question, a: Read | null, b: Read | null, third: Read | null): Outcome {
+ *  A disputed answer gets the mark two examiners share, or else the third examiner's, if that is the strongest model (`strong`). */
+export function decide(q: B5Question, a: Read | null, b: Read | null, third: Read | null, strong = true): Outcome {
   const suggestion = a ? marksFor(q, a) : b ? marksFor(q, b) : 0;
   const teacher = (review: string): Outcome => ({ marks: suggestion, by: "teacher", review });
   if (q.diagram) return teacher("Diagram questions are always marked by a teacher");
@@ -135,6 +138,7 @@ export function decide(q: B5Question, a: Read | null, b: Read | null, third: Rea
   const usable = [a, b, third].filter((r): r is Read => Boolean(r) && r!.status !== "unreadable" && !codeCheck(q, r!));
   for (const x of usable) for (const y of usable) if (x !== y && marksFor(q, x) === marksFor(q, y) && (x.status === "unanswered") === (y.status === "unanswered"))
     return { marks: marksFor(q, x), by: "two_agree", review: null };
+  if (!strong) return teacher("No two examiners gave the same mark");
   if (third.status === "unreadable") return teacher("The third examiner couldn't read this answer");
   if (third.status === "unanswered") return teacher("The third examiner found no answer here"); // it sees only a cut-out, so never a silent zero
   const wrong = codeCheck(q, third);

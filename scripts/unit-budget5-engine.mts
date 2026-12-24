@@ -8,18 +8,19 @@ let logged = ""; for (const k of ["log", "error", "warn"] as const) { const was 
 for (const st of [process.stdout, process.stderr]) { const w = st.write.bind(st); (st as any).write = (x: any, ...r: any[]) => { const t = String(x); logged += t; return /^\s*[✓✗]/.test(t) || /Error|at /.test(t) ? w(x, ...r) : true; }; }
 
 // ---- stand-in providers. `plan` decides each answer: given the question ids asked, return criteria met per question.
-type Seen = { who: "grader" | "checker" | "judge"; auth: string; body: any; raw: string };
-let seen: Seen[] = [], fails: Record<string, (number | "garbage" | "cut" | "drop" | "sensitive")[]> = {}, polls = 0, slowPolls = 0, batchFate = "succeeded", tokens = { grader: [15000, 20000], checker: [15000, 16000], judge: [2500, 700] } as Record<string, number[]>;
+type Seen = { who: "grader" | "checker" | "judge" | "close"; auth: string; body: any; raw: string };
+let seen: Seen[] = [], fails: Record<string, (number | "garbage" | "cut" | "drop" | "sensitive")[]> = {}, polls = 0, slowPolls = 0, batchFate = "succeeded", tokens = { grader: [15000, 20000], checker: [15000, 16000], judge: [2500, 700], close: [2000, 900] } as Record<string, number[]>;
 let answer: (who: string, q: any) => any = () => ({});
 const batches = new Map<string, any[]>();
 const textOf = (b: any) => (b.messages.at(-1).content as any[]).filter((c) => c.type === "text").map((c) => c.text).join("\n");
 const reply = (who: string, text: string) => { const qs = JSON.parse(text.split("(JSON):\n")[1].split("\n\n")[0]);
   return JSON.stringify({ questions: qs.map((q: any) => ({ question_id: q.id, status: "answered", page: 1, end_page: 1, top: 0.3, bottom: 0.4, quote: "work", final_answer: null, option: q.correct_option ?? null, criteria_met: q.criteria.map((c: any) => c.id), reason: `${who} reason`, feedback: "Good", mistake: "none", ...answer(who, q) })) }); };
 const claudeMsg = (b: any, who: string, fate?: any) => ({ id: "m", type: "message", role: "assistant", model: b.model, stop_sequence: null, stop_reason: fate === "cut" ? "max_tokens" : "end_turn", content: [{ type: "text", text: fate === "garbage" ? "Sorry!" : reply(who, textOf(b)) }],
-  usage: { input_tokens: tokens[who][0], output_tokens: tokens[who][1], cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens_details: { thinking_tokens: 700 } } });
+  usage: { input_tokens: tokens[who][0], output_tokens: Math.min(tokens[who][1], b.max_tokens), // no reply can be longer than the limit in the request
+     cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens_details: { thinking_tokens: 700 } } });
 const srv = http.createServer((req, res) => { const ch: Buffer[] = []; req.on("data", (c) => ch.push(c)); req.on("end", () => {
   const raw = Buffer.concat(ch).toString(), b = raw ? JSON.parse(raw) : null, out = (s: number, d: any) => { res.writeHead(s, { "content-type": "application/json" }); res.end(JSON.stringify(d)); };
-  const auth = String(req.headers.authorization ?? req.headers["x-api-key"] ?? ""), who = (b: any) => (/haiku/.test(b.model) ? "grader" : /sonnet/.test(b.model) ? "judge" : "checker") as Seen["who"];
+  const auth = String(req.headers.authorization ?? req.headers["x-api-key"] ?? ""), who = (b: any) => (/haiku/.test(b.model) ? (/Judge this one question/.test(textOf(b)) ? "close" : "grader") : /sonnet/.test(b.model) ? "judge" : "checker") as Seen["who"];
   const next = (w: string) => fails[w]?.shift();
   if (req.url === "/chat/completions") {
     seen.push({ who: "checker", auth, body: b, raw }); const f = next("checker");
@@ -78,7 +79,7 @@ startJobs();
 const mark = async (o: { speed?: "batch" | "instant"; id?: string } = {}) => { seen = []; const id = o.id ?? sheet(), r = E.startRun({ attemptId: id, speed: o.speed ?? "batch", userId: "u1" }); return wait(r.run_id, id); };
 const wait = async (runId: string, id: string) => { for (let i = 0; i < 600; i++) { const r = one<any>("SELECT * FROM b5_runs WHERE id = ?", runId); if (["done", "needs_review", "failed"].includes(r.state)) { const at = one<any>("SELECT * FROM attempts WHERE id = ?", id); return { r, at, ev: json<any>(at.evaluation, null), calls: M.callsOf(runId), detail: json<any[]>(r.detail, []), cost: M.committedInr(runId), seen: [...seen] }; } await new Promise((x) => setTimeout(x, 20)); } throw new Error("too slow " + JSON.stringify(one("SELECT * FROM b5_runs WHERE id = ?", runId))); };
 const count = (x: Seen[], w: string) => x.filter((s) => s.who === w).length, qe = (x: any, id: string) => x.ev.questions.find((q: any) => q.question_id === id);
-const reset = () => { answer = () => ({}); fails = {}; batchFate = "succeeded"; slowPolls = 0; tokens = { grader: [15000, 20000], checker: [15000, 16000], judge: [2500, 700] }; };
+const reset = () => { answer = () => ({}); fails = {}; batchFate = "succeeded"; slowPolls = 0; tokens = { grader: [15000, 20000], checker: [15000, 16000], judge: [2500, 700], close: [2000, 900] }; };
 
 // ---- agreement
 slowPolls = 3; let x = await mark();
@@ -107,7 +108,7 @@ ok(x.cost <= 5, "still under ₹5");
 // ---- the ₹5 limit
 answer = (who) => ({ criteria_met: who === "grader" ? ["a"] : [] }); tokens.judge = [2800, 1800]; tokens.grader = [9000, 36000]; tokens.checker = [11000, 24000]; x = await mark();
 ok(x.cost <= 5 && x.calls.every((k) => k.cost_inr <= k.reserved_inr + 1e-9), `never above ₹5, even with the longest answers (₹${x.cost.toFixed(2)})`);
-run("INSERT INTO platform_settings VALUES ('budget5_usd_inr', '185')"); x = await mark();
+run("INSERT INTO platform_settings VALUES ('budget5_usd_inr', '205')"); x = await mark();
 ok(x.cost <= 5 && x.detail.some((d) => /limit was reached/.test(d.review ?? "")) && x.at.status === "evaluated", `when the money runs out the rest goes to the teacher (₹${x.cost.toFixed(2)})`);
 run("UPDATE platform_settings SET value = '700' WHERE key = 'budget5_usd_inr'"); x = await mark(); ok(x.r.state === "failed" && !x.seen.length && /limit/.test(x.at.error), "if even the first call could pass ₹5, nothing is sent"); run("DELETE FROM platform_settings WHERE key = 'budget5_usd_inr'");
 
@@ -142,11 +143,35 @@ const parts = jj[0].body.messages[0].content; ok(parts.filter((k: any) => k.type
 ok(x.calls.every((k) => k.cost_inr <= k.reserved_inr + 1e-9) && qe(x, "q4").marks_awarded === 1 && qe(x, "q2").marks_awarded === 1, "it stays inside the money held for it");
 reset(); answer = apart; tokens.grader = [15000, 8000]; tokens.checker = [15000, 6000]; tokens.judge = [2500, 600]; fails = { judge: ["garbage"] }; x = await mark({ speed: "instant" }); jj = x.seen.filter((s) => s.who === "judge");
 ok(jj.length > 1 && jj.slice(1).every((s) => !asked(s).includes(",")) && x.cost <= 5 && !qe(x, "q4").needs_review, `an unusable shared reply: answers are tried once more, one by one, biggest first (₹${x.cost.toFixed(2)})`);
-reset(); answer = apart; tokens.judge = [3500, 1500]; run("INSERT INTO platform_settings VALUES ('budget5_usd_inr', '125')"); x = await mark({ speed: "instant" }); jj = x.seen.filter((s) => s.who === "judge"); run("DELETE FROM platform_settings WHERE key = 'budget5_usd_inr'");
-ok(x.cost <= 5 && x.at.status === "evaluated" && x.detail.filter((d) => /limit was reached/.test(d.review ?? "")).length === 3 - new Set(jj.flatMap((s) => asked(s).split(","))).size && x.detail.some((d) => /limit was reached/.test(d.review ?? "")), `instant with little money left: only what fits is checked (₹${x.cost.toFixed(2)}, ${jj.length} sent)`);
+reset(); answer = apart; tokens.judge = [2700, 1500]; run("INSERT INTO platform_settings VALUES ('budget5_usd_inr', '125')"); x = await mark({ speed: "instant" }); jj = x.seen.filter((s) => s.who === "judge"); run("DELETE FROM platform_settings WHERE key = 'budget5_usd_inr'");
+ok(x.cost <= 5 && x.at.status === "evaluated" && jj.length >= 1 && jj[0] && asked(jj[0]).startsWith("q4") && x.ev.questions.filter((q: any) => q.needs_review).every((q: any) => ["q5", "q2", "q3"].includes(q.question_id)), `instant with little money left: Sonnet takes the widest dispute, never above the limit (₹${x.cost.toFixed(2)}, ${jj.length} sent)`);
 reset(); answer = apart; x = await mark(); jj = x.seen.filter((s) => s.who === "judge"); ok(jj.length === 3 && jj.every((s) => !asked(s).includes(",") && s.body.max_tokens === 1800) && x.ev.questions.filter((q: any) => q.needs_review).length === 1, `half price: every answer still gets its own third check (₹${x.cost.toFixed(2)})`);
 
 for (const bad of ["cut", "garbage"] as const) { reset(); tokens.grader = [9000, 7000]; fails = { grader: [bad] }; x = await mark({ speed: "instant" }); const k = x.calls.find((k) => k.call_key === "grader:1")!; ok(x.at.score === 13 && k.state === "failed" && k.cost_inr < k.reserved_inr && k.output_tokens === 7000, `instant: a ${bad} reply is counted at its real cost, not as a broken connection`); }
+
+// ---- little money left: a shorter Sonnet reply, then a closer look by Haiku
+const thirds = (o: Record<string, number>) => (who: string, q: any) => ({ criteria_met: q.criteria.map((c: any) => c.id).slice(0, o[who]) }), rate = (v: number | null) => (v ? run("INSERT INTO platform_settings VALUES ('budget5_usd_inr', ?)", String(v)) : run("DELETE FROM platform_settings WHERE key = 'budget5_usd_inr'"));
+const open = (x: any) => x.ev.questions.filter((q: any) => q.needs_review).map((q: any) => q.question_id).join(), by = (x: any, id: string) => x.detail.find((d: any) => d.question_id === id);
+reset(); tokens.grader = [15000, 20000]; tokens.checker = [15000, 24000]; answer = thirds({ grader: 99, checker: 0, judge: 1, close: 0 }); x = await mark({ speed: "instant" }); jj = x.seen.filter((s) => s.who === "judge");
+ok(jj.length >= 1 && jj.some((s) => s.body.max_tokens < 1800 + 400 * (asked(s).split(",").length - 1)) && jj.every((s) => s.body.max_tokens >= 900) && x.cost <= 5, `a third check is made shorter instead of being dropped (₹${x.cost.toFixed(2)}, ${jj.map((s) => `${asked(s)}: ${s.body.max_tokens}`).join(" · ")})`);
+rate(165); reset(); tokens.grader = [15000, 20000]; tokens.checker = [15000, 16000]; answer = thirds({ grader: 99, checker: 0, judge: 1, close: 0 }); x = await mark({ speed: "instant" }); const cl = x.seen.filter((s) => s.who === "close");
+ok(cl.length === 3 && !x.seen.some((s) => s.who === "judge") && open(x) === "q5" && qe(x, "q4").marks_awarded === 0 && by(x, "q4").by === "two_agree" && x.cost <= 5, `no room for Sonnet: Haiku looks again at each answer alone, and two equal marks settle it (₹${x.cost.toFixed(2)})`);
+ok(by(x, "q4").examiners[2].role === "close" && /Haiku/.test(by(x, "q4").examiners[2].model) && cl.every((s) => s.body.max_tokens === 3000 && s.body.messages[0].content.filter((k: any) => k.type === "image").length === 1 && !/reason"|grader reason|checker reason/.test(textOf(s.body))), "it is shown as Haiku's closer look and is told nothing about earlier marks");
+answer = thirds({ grader: 99, checker: 0, judge: 1, close: 1 }); x = await mark({ speed: "instant" }); ok(open(x).includes("q4") && /No two examiners/.test(by(x, "q4").review), "Haiku's closer look never decides alone: three different marks go to the teacher"); rate(null);
+
+// ---- settling what is left, with what is left of the ₹5
+const S = async (id: string) => { const r = one<any>("SELECT * FROM b5_runs WHERE attempt_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", id); E.startSettling(r); for (let i = 0; i < 600 && E.settleState(id).busy; i++) await new Promise((q) => setTimeout(q, 20)); const at = one<any>("SELECT * FROM attempts WHERE id = ?", id), r2 = one<any>("SELECT * FROM b5_runs WHERE id = ?", r.id); return { r: r2, at, ev: json<any>(at.evaluation, null), detail: json<any[]>(r2.detail, []), cost: M.committedInr(r.id), seen: [...seen] }; };
+const waiting = (x: any) => E.settleable(x.r, x.ev.questions.filter((q: any) => q.needs_review).map((q: any) => q.question_id)).join();
+/** As the version before left it: Sonnet didn't fit, and nobody looked again. */
+const leftover = async () => { reset(); answer = thirds({ grader: 99, checker: 0, judge: 1, close: 0 }); fails = { "judge-send": [] }; const x = await mark({ speed: "instant" }), ids = ["q2", "q3", "q4"]; run("DELETE FROM b5_calls WHERE run_id = ? AND call_key LIKE 'judge:%'", x.r.id);
+  run("UPDATE b5_runs SET judge = ?, state = 'needs_review' WHERE id = ?", JSON.stringify(Object.fromEntries(ids.map((i) => [i, { skipped: "the ₹5 limit was reached" }]))), x.r.id); for (const q of x.ev.questions) if (ids.includes(q.question_id)) { q.needs_review = true; q.marks_awarded = q.max_marks; }
+  run("UPDATE attempts SET evaluation = ?, score = 13 WHERE id = ?", JSON.stringify(x.ev), x.at.id); seen = []; return { ...x, r: one<any>("SELECT * FROM b5_runs WHERE id = ?", x.r.id) }; };
+let lo = await leftover(); const before = M.committedInr(lo.r.id); ok(waiting(lo) === "q2,q3,q4", "answers left by the limit can be settled, diagrams can't");
+{ const ev = json<any>(lo.at.evaluation, null); lo.ev.questions.find((q: any) => q.question_id === "q2").needs_review = false; Object.assign(lo.ev.questions.find((q: any) => q.question_id === "q2"), { marks_awarded: 1.5, teacher_override: true }); run("UPDATE attempts SET evaluation = ? WHERE id = ?", JSON.stringify(lo.ev), lo.at.id); void ev; }
+x = await S(lo.at.id) as any; ok(open(x) === "q5" && x.seen.every((s) => s.who === "judge" || s.who === "close") && x.seen.length >= 1 && x.seen.every((s) => !asked(s).includes("q2")) && x.cost <= 5 && x.cost > before, `settling asks only about what is left, never pays for the sheet again, and stays under ₹5 (₹${before.toFixed(2)} → ₹${x.cost.toFixed(2)})`);
+ok(qe(x, "q2").marks_awarded === 1.5 && qe(x, "q4").marks_awarded === 1 && x.at.score === 1 + 1.5 + 1 + 1 + 2 && x.at.status === "evaluated" && x.r.state === "needs_review" && by(x, "q4").by === "judge", "the teacher's mark stays, the total follows"); ok(waiting(x) === "", "nothing more to offer afterwards");
+lo = await leftover(); fails = { judge: ["garbage", "garbage", "garbage", "garbage"], close: ["garbage", "garbage", "garbage"] }; x = await S(lo.at.id) as any; ok(x.at.status === "evaluated" && x.at.score === 13 && x.cost <= 5 && waiting(x) === "", "if every new look fails, the sheet keeps its marks and the answers stay with the teacher");
+lo = await leftover(); run("UPDATE attempts SET files = '[\"s/p1.jpg\"]' WHERE id = ?", lo.at.id); x = await S(lo.at.id) as any; ok(!x.seen.length && /changed/.test(E.settleState(lo.at.id).error ?? ""), "pages changed since: nothing is sent");
 
 // ---- never twice, and restarts
 reset(); slowPolls = 5; seen = []; let id = sheet(); const r1 = E.startRun({ attemptId: id, speed: "batch" }), r2 = E.startRun({ attemptId: id, speed: "batch" }); ok(r2.already && r2.run_id === r1.run_id, "pressing the button twice starts one marking");
