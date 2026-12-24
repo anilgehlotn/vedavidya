@@ -4,7 +4,7 @@ import { z } from "zod";
 import { json, one, run } from "../db.js";
 import type { Question, Section } from "../ai/schemas.js";
 import { PermanentError, registerJob, enqueueJob, stage } from "../lib/jobs.js";
-import { SETUP } from "./config.js";
+import { CRITERIA } from "./config.js";
 import { paperHash } from "./engine.js";
 import { keyFor } from "./keys.js";
 import { usd, usdInr } from "./money.js";
@@ -48,17 +48,22 @@ registerJob<{ paper_id: string; org_id: string }>("b5_criteria", {
   concurrency: 2, describe: ({ paper_id }) => `yes/no criteria for paper ${paper_id}`,
   run: async ({ paper_id, org_id }) => {
     const p = paperOf(paper_id, org_id); if (!p) return { skipped: "paper deleted" };
-    const model = SETUP.judge!, key = keyFor("claude", org_id); if (!key) throw new PermanentError("The Claude key is missing", "AI_OFF");
+    const key = keyFor("claude", org_id); if (!key) throw new PermanentError("The Claude key is missing", "AI_OFF");
     stage("writing yes/no criteria");
     const qs = p.sections.flatMap((s) => s.questions);
-    let r: Awaited<ReturnType<typeof claudeJson<z.infer<typeof Proposal>>>>;
-    try {
-      r = await claudeJson(key, { model, maxOutput: 16_000, format: Proposal,
+    let model = CRITERIA.model, r: Awaited<ReturnType<typeof claudeJson<z.infer<typeof Proposal>>>>;
+    const ask = () => claudeJson(key, { model, maxOutput: CRITERIA.maxOutput, format: Proposal,
         system: "You turn an exam's marking scheme into yes/no criteria for examiners in Indian schools. Each criterion is one thing the student's answer must show, checkable with yes or no, naming the expected result, and worth exactly 0.5 or 1 mark. " +
           "For each question the marks must add up exactly to the question's marks, split over the scheme's steps and sub-parts as the scheme does. Don't add anything the scheme doesn't ask for. Accepting other valid methods is the examiner's job: word criteria by result or idea, not by one method. " +
-          "unit: for questions with one numeric answer that needs a unit, that unit, else null. diagram: true if the student must draw something.",
+          "Make each criterion clear enough that two examiners would decide the same: name the exact value, statement or idea, and never join two things that could be half right. Give separate ideas their own 0.5 marks where the scheme allows it. " +
+          "Start a criterion with its sub-part, such as (a) or (ii), when the question has them, and give each sub-part the marks printed for it. Where the student may choose an example, a counterexample or wording, say that any correct one counts, and give one or two as examples. " +
+          "If a question offers a choice (OR), a full answer to either choice must earn all the marks: every criterion covers both, written as 'First choice: ... OR second choice: ...'. If the scheme or solution covers only one choice, work out the other yourself. " +
+          "Work out each answer yourself. If the scheme is wrong, still follow it, because the teacher decides. For multiple choice, write one criterion naming the correct option's letter and text. " +
+          "unit: for questions with one numeric answer that needs a unit, that unit, else null. diagram: true only if marks are given for something the student must draw.",
         text: `Paper: ${p.title}${p.subject ? ` (${p.subject})` : ""}\n${p.marking_notes?.trim() ? `The teacher's own marking rules: ${p.marking_notes.trim()}\n` : ""}\nQuestions (JSON):\n` +
-          JSON.stringify(qs.map((q) => ({ id: q.id, type: q.type, marks: q.marks, question: q.text, numeric_answer: q.numeric_answer ?? undefined, solution: q.solution, scheme: q.rubric }))) + "\n\nWrite the criteria for every question, in order." });
+          JSON.stringify(qs.map((q) => ({ id: q.id, type: q.type, marks: q.marks, question: q.text, options: q.options.length ? q.options : undefined, correct_option: q.correct_option === null ? undefined : ID(q.correct_option).toUpperCase(), numeric_answer: q.numeric_answer ?? undefined, solution: q.solution, scheme: q.rubric }))) + "\n\nWrite the criteria for every question, in order." });
+    try {
+      r = await ask().catch((e) => { if (!(e instanceof ProviderError) || e.code !== "AI_REQUEST_INVALID") throw e; model = CRITERIA.spare; return ask(); }); // refused, so nothing was paid
     } catch (e) { if (e instanceof ProviderError && !e.busy) throw new PermanentError(e.message, e.code, { cause: e }); throw e; } // never sent twice after a doubtful failure
     const cost = usd(model, "instant", r.usage) * usdInr();
     // Also counted in the institute's monthly AI bill, like every other use of Claude.

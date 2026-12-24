@@ -38,7 +38,7 @@ try {
   const root = (await call("POST", "/auth/register", null, { institute: "Platform", name: "Owner", email: "root-admin@example.com", password: "Root-pass#2026" })).data.token;
   const T = (await call("POST", "/auth/register", null, { institute: "Lake School", name: "Head", email: "head@example.com", password: "Head-pass#2026" })).data.token;
   const q = (i, type, marks) => ({ id: `q${i}`, type, text: `Question ${i}: explain`, options: type === "mcq" ? ["A", "B", "C", "D"] : [], correct_option: type === "mcq" ? 1 : null, numeric_answer: null, marks, negative_marks: 0, difficulty: "medium", topic: "Motion", bloom: "understand", solution: "Solution", rubric: [{ step: "All of it", marks }] });
-  const paper = (await call("POST", "/papers", T, { title: "Motion", subject: "Physics", duration_min: 60, sections: [{ name: "A", instructions: "", questions: [q(1, "mcq", 1), q(2, "short", 2), q(3, "short", 3)] }] })).data;
+  const paper = (await call("POST", "/papers", T, { title: "Motion", subject: "Physics", duration_min: 60, sections: [{ name: "A", instructions: "", questions: [q(1, "mcq", 1), q(2, "short", 2), { ...q(3, "short", 3), text: "Question 3: explain\nOR\nState it" }] }] })).data;
   const batch = (await call("POST", "/batches", T, { name: "9th", course: "CBSE" })).data.id; await call("POST", "/students/bulk", T, { batch_id: batch, csv: "Asha,1\nBilal,2" });
   const test = (await call("POST", "/tests", T, { title: "Motion test", paper_id: paper.id, mode: "offline", batch_ids: [batch] })).data.id;
   const atts = (await call("GET", `/tests/${test}`, T)).data.attempts.sort((a, b) => a.student_name.localeCompare(b.student_name));
@@ -88,7 +88,8 @@ try {
   ok(/criteria/.test((await call("POST", `/tests/${test}/evaluate`, T, {})).data.error), "won't mark before the criteria are approved");
   await t0.goto(`${BASE}/app/papers/${paper.id}/criteria`); await t0.getByRole("button", { name: "Write criteria from the marking scheme" }).click(); await t0.getByLabel("Question 3, point 3").waitFor({ timeout: 20000 });
   await t0.getByLabel("Remove point 3").click(); ok(await t0.getByRole("button", { name: "✓ Approve criteria" }).isDisabled(), "can't approve when marks don't add up");
-  await t0.getByRole("button", { name: "+ Add a point" }).nth(2).click(); await t0.getByLabel("Question 3, point 3").fill("States the unit"); await shot(t0, "criteria"); await t0.getByRole("button", { name: "✓ Approve criteria" }).click(); await t0.getByText(/✓ Approved/).first().waitFor();
+  await t0.getByRole("button", { name: "+ Add a point" }).nth(2).click(); await t0.getByLabel("Question 3, point 3").fill("States the unit"); { const asked = JSON.parse(sent.find((x) => /Write the criteria for every question/.test(x))), t = textOf(asked); ok(/opus/.test(asked.model) && /"options":\["A","B","C","D"\],"correct_option":"B"/.test(t) && /offers a choice \(OR\)/.test(JSON.stringify(asked.system)), "the strongest model writes them, with the options, the right answer and the rule for a choice"); }
+  ok(await t0.getByText("This question has a choice (OR)").count() === 1, "only the question with a choice asks the teacher to check both"); await shot(t0, "criteria"); await t0.getByRole("button", { name: "✓ Approve criteria" }).click(); await t0.getByText(/✓ Approved/).first().waitFor();
   const cr = (await call("GET", `/papers/${paper.id}/criteria`, T)).data; ok(cr.questions[2].criteria[2].text === "States the unit" && cr.approved_at && cr.cost_inr > 0, "edits saved, approved, paper cost recorded");
   ok((await call("PUT", `/papers/${paper.id}/criteria`, T, { approve: true, questions: [{ id: "q2", diagram: false, unit: null, criteria: [{ text: "x", marks: 1 }] }] })).status === 400, "the server refuses criteria that don't add up");
 

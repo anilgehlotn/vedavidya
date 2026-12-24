@@ -49,6 +49,7 @@ ok(R.marksFor(mcq, r([], { option: 2 })) === 1 && R.marksFor(mcq, r(["a"], { opt
 ok(R.sheetTotal([1, 0.5, 2.5]) === 4 && R.sheetTotal([-1, 0.5]) === 0, "sheet total");
 ok(!R.criteriaProblems(q()).length && R.criteriaProblems(q({ marks: 4 })).length === 1 && R.criteriaProblems(q({ criteria: [{ id: "a", text: "x", marks: 3 as any }] })).length === 1, "criteria must be 0.5 or 1 and add up");
 
+ok(["(a) Show it.\nOR\n(a) State it.", "Find x. OR Find y.", "Find x.\n(or)\nFind y.", "प्रश्न\nअथवा\nदूसरा"].every(R.hasChoice) && !["Is it true or false?", "FOR all n", "ORDER these", "Find the ORIGIN"].some(R.hasChoice), "questions with a choice are noticed, an ordinary 'or' isn't");
 // ---- reading replies
 const good = JSON.stringify({ questions: [r(["a"])] }), parse = (t: string) => R.parseReads(t, [q()], 4);
 ok(parse(good).ok && parse("```json\n" + good + "\n```").ok, "a good reply is read");

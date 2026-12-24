@@ -17,7 +17,7 @@ import { availability, keyFor, keyStatus, missingKey, orgKey, orgKeyStatus, orgK
 import { usdInr } from "./money.js";
 import type { RunQuestion } from "./prompts.js";
 import { zaiTest } from "./providers.js";
-import { criteriaProblems, sheetTotal } from "./rules.js";
+import { criteriaProblems, hasChoice, sheetTotal } from "./rules.js";
 
 export const budget5Routes = Router();
 const wrap = (fn: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response, next: NextFunction) => { fn(req, res).catch(next); };
@@ -99,7 +99,7 @@ const getPaper = (req: Request) => paperOf(String(req.params.id), req.user!.org_
 function criteriaView(paper: NonNullable<ReturnType<typeof getPaper>>) {
   const c = one<any>("SELECT * FROM b5_criteria WHERE paper_id = ?", paper.id), questions = json<RunQuestion[]>(c?.questions ?? null, []);
   return { paper: { id: paper.id, title: paper.title }, state: c?.state ?? "none", error: c?.error ?? null, cost_inr: c?.cost_inr ?? 0, approved_at: c?.approved_at ?? null, outdated: Boolean(c) && c.paper_hash !== paperHash(paper.sections),
-    questions: questions.map((q) => ({ id: q.id, type: q.type, text: q.text, marks: q.marks, diagram: q.diagram, unit: q.unit, numeric_answer: q.numeric_answer, criteria: q.criteria, problems: criteriaProblems(q) })) };
+    questions: questions.map((q) => ({ id: q.id, type: q.type, text: q.text, marks: q.marks, diagram: q.diagram, unit: q.unit, numeric_answer: q.numeric_answer, choice: hasChoice(q.text), criteria: q.criteria, problems: criteriaProblems(q) })) };
 }
 budget5Routes.get("/papers/:id/criteria", staff, only, (req, res) => { const p = getPaper(req); return p ? res.json(criteriaView(p)) : res.status(404).json({ error: "Not found" }); });
 budget5Routes.post("/papers/:id/criteria", staff, only, rateLimit("b5-criteria", 20, 60 * 60_000, (r) => r.user?.org_id ?? "?"), (req, res) => {

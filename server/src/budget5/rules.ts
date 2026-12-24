@@ -6,6 +6,8 @@ export const Criterion = z.object({ id: z.string().min(1), text: z.string().min(
 export interface B5Question { id: string; type: "mcq" | "numeric" | "short" | "long"; marks: number; negative_marks: number; diagram: boolean;
   correct_option: number | null; numeric_answer: number | null; /** e.g. "m/s"; null when no unit is needed. */ unit: string | null; criteria: z.infer<typeof Criterion>[] }
 
+/** Does the question offer a choice ("OR")? Only a capital OR, or one alone on its line, so that an ordinary "or" doesn't count. */
+export const hasChoice = (text: string) => /(^|[\s.?!)(])OR(?=$|[\s:(])/.test(text) || /^\s*\(?(or|अथवा|या)\)?\s*$/im.test(text);
 /** Problems that stop a set of criteria from being approved. */
 export function criteriaProblems(q: B5Question): string[] {
   const out: string[] = [], total = q.criteria.reduce((t, c) => t + c.marks, 0);

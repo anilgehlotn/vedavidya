@@ -16,6 +16,7 @@ export const MODELS: Record<string, ModelSpec> = {
     { from: "2026-01-01", speed: "batch", in: 0.05, out: 0.25, cachedIn: 0.005, long: { over: 100_000, in: 0.25, out: 1.25, cachedIn: 0.025 } }] },
   "claude-sonnet-5-6": { provider: "claude", label: "Claude Sonnet 5.6", batch: true, imageInput: true, prices: [
     { from: "2026-01-01", speed: "instant", in: 2, out: 10, cachedIn: 0.1 }, { from: "2026-01-01", speed: "batch", in: 1, out: 5, cachedIn: 0.05 }] },
+  "claude-opus-5-5": { provider: "claude", label: "Claude Opus 5.5", batch: false, imageInput: true, prices: [{ from: "2026-01-01", speed: "instant", in: 4, out: 20, cachedIn: 0.2 }] },
   // No batch API or batch price in Z.ai's docs, so it always runs at the normal price. Its thinking can't be switched off.
   "glm-5.3-flash": { provider: "zai", label: "GLM-5.3-Flash", batch: false, imageInput: true, prices: [
     { from: "2026-01-01", speed: "instant", in: 0.15, out: 0.5, cachedIn: 0.03 }] },
@@ -34,6 +35,9 @@ export interface Limits { effort: "low" | "medium" | "high"; /** Output limit, t
 export interface Setup { grader: string; checker: string; /** null: disputed questions go straight to the teacher. */ judge: string | null }
 /** Sonnet as main examiner was priced from the real bill (about Rs 13 a student), so Haiku is the main examiner. */
 export const SETUP: Setup = { grader: "claude-haiku-5-5", checker: "glm-5.3-flash", judge: "claude-sonnet-5-6" };
+/** Writes a paper's yes/no criteria, once per paper: a mistake there would cost every student in the class.
+ *  The spare is used only if the key can't use the first one. */
+export const CRITERIA = { model: "claude-opus-5-5", spare: "claude-sonnet-5-6", maxOutput: 32_000 };
 export const LIMITS: Record<string, Partial<Record<Role, Limits>>> = {
   "claude-haiku-5-5": { grader: { effort: "medium", maxOutput: 36_000 } },
   "claude-sonnet-5-6": { judge: { effort: "low", maxOutput: 1_800 } },

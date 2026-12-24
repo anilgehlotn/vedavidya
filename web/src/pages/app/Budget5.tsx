@@ -112,7 +112,7 @@ export function AiProviders() {
 }
 
 // ---- Yes/no criteria ----
-interface CritQ { id: string; type: string; text: string; marks: number; diagram: boolean; unit: string | null; numeric_answer: number | null; criteria: { id?: string; text: string; marks: 0.5 | 1 }[]; problems: string[] }
+interface CritQ { id: string; type: string; text: string; marks: number; diagram: boolean; unit: string | null; numeric_answer: number | null; choice: boolean; criteria: { id?: string; text: string; marks: 0.5 | 1 }[]; problems: string[] }
 interface Crit { paper: { id: string; title: string }; state: "none" | "making" | "ready" | "failed"; error: string | null; cost_inr: number; approved_at: string | null; outdated: boolean; questions: CritQ[] }
 export function Criteria() {
   const { id } = useParams(), c = useApi<Crit>(`/papers/${id}/criteria`), toast = useToast();
@@ -132,7 +132,7 @@ export function Criteria() {
     <ErrorBox error={err} />
     {making ? <div className="card card-pad"><div className="row"><span className="spinner" /><b>Writing the criteria…</b></div><p className="small muted">About a minute. You can leave this page.</p></div>
       : d.state === "none" || d.outdated ? <div className="card"><Empty title={d.outdated ? "The question paper has changed" : "No criteria yet"} icon="paper" action={<button className="btn btn-primary" disabled={busy} onClick={make}>Write criteria from the marking scheme</button>}>
-          Budget ₹5 checks every answer against small yes/no points worth ½ or 1 mark. The AI suggests them once per paper (a few rupees, not counted in a student's ₹5), then you check and approve them.</Empty></div>
+          Budget ₹5 checks every answer against small yes/no points worth ½ or 1 mark. The AI (Claude Opus) suggests them once per paper (about ₹10 to ₹30, not counted in a student's ₹5), then you check and approve them.</Empty></div>
       : <>
         {d.error && <div className="error-box" style={{ marginBottom: 14 }}>{d.error}</div>}
         <p className="small muted" style={{ marginBottom: 12 }}>Read each point as a question: "Did the student show this?" Each is worth ½ or 1 mark. Questions ticked "Needs a diagram" always go to a teacher: untick one if the AI should mark it.</p>
@@ -140,6 +140,7 @@ export function Criteria() {
           <section key={q.id} className="card card-pad stack" aria-label={`Question ${i + 1}`}>
             <div className="row between wrap" style={{ alignItems: "flex-start" }}><div className="grow"><b>Question {i + 1}</b><div className="small"><MathText text={q.text} /></div></div>
               <span className={`badge ${s === q.marks ? "green" : "red"}`}>{s} of {q.marks} marks</span></div>
+            {q.choice && <div className="small" style={{ color: "var(--amber)" }}>This question has a choice (OR). Check that every point covers both choices, so a student can get full marks from either one.</div>}
             {q.criteria.map((k, n) => <div key={n} className="row" style={{ gap: 8 }}>
               <input className="input grow" style={{ minWidth: 0 }} aria-label={`Question ${i + 1}, point ${n + 1}`} value={k.text} maxLength={500} onChange={(e) => edit(i, { criteria: q.criteria.map((x, y) => (y === n ? { ...x, text: e.target.value } : x)) })} />
               <select className="input" style={{ width: 76, flex: "none" }} aria-label={`Marks for point ${n + 1}`} value={k.marks} onChange={(e) => edit(i, { criteria: q.criteria.map((x, y) => (y === n ? { ...x, marks: Number(e.target.value) as 0.5 | 1 } : x)) })}><option value={1}>1</option><option value={0.5}>½</option></select>
